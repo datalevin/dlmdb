@@ -7,7 +7,8 @@
 #include <assert.h>
 #include <stdio.h>
 
-enum { KEY_COUNT = 4096, KEY_BYTES = 384, MAX_ID = KEY_COUNT * 2 + 3 };
+enum { BASE_KEY_COUNT = 4096, KEY_BYTES = 384, VALUE_BYTES = 4096,
+	BASE_PAGE_SIZE = VALUE_BYTES * 4 };
 
 static MDB_val test_key(unsigned char *buf, unsigned id, int integer) {
 	uint64_t number = id;
@@ -36,7 +37,7 @@ static void compare_seek(MDB_cursor *cursor, MDB_val target,
 	MDB_cursor_op op) {
 	MDB_cursor *fresh;
 	MDB_val key = target, data = {0}, refkey = target, refdata = {0};
-	unsigned char saved_key[KEY_BYTES], saved_data[4096];
+	unsigned char saved_key[KEY_BYTES], saved_data[VALUE_BYTES];
 	int rc = mdb_cursor_get(cursor, &key, &data, op);
 	size_t key_size = key.mv_size, data_size = data.mv_size;
 	if (!rc) {
@@ -63,7 +64,7 @@ static void compare_seek(MDB_cursor *cursor, MDB_val target,
 
 static void put_value(MDB_cursor *cursor, unsigned id, int integer,
 	size_t value_size, uint64_t version) {
-	unsigned char key_buf[KEY_BYTES], value_buf[4096] = {0};
+	unsigned char key_buf[KEY_BYTES], value_buf[VALUE_BYTES] = {0};
 	MDB_val key = test_key(key_buf, id, integer);
 	MDB_val data = {value_size, value_buf};
 	memcpy(value_buf, &version, sizeof(version));
@@ -184,23 +185,38 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 	MDB_dbi dbi;
 	int integer = (dbflags & MDB_INTEGERKEY) != 0;
 	int dupsort = (dbflags & MDB_DUPSORT) != 0;
-	size_t value_size = integer ? 4096 : (dupsort ? 8 : 64);
-	unsigned char present[MAX_ID] = {0};
-	uint64_t versions[MAX_ID] = {0};
+	size_t value_size = dupsort ? 8 : 64;
 	unsigned char key_buf[KEY_BYTES];
 	MDB_val key, data;
 	MDB_stat stat;
 	assert(mkdtemp(dir));
 	assert(mdb_env_create(&env) == 0);
-	assert(mdb_env_set_mapsize(env, 128UL * 1024 * 1024) == 0);
+	unsigned page_size = env->me_os_psize;
+	if (page_size > MAX_PAGESIZE)
+		page_size = MAX_PAGESIZE;
+	/* Larger pages hold more keys in both the leaves and the root. Keep
+	 * the key count a power of two for the odd-stride update order below.
+	 */
+	unsigned scale = page_size > BASE_PAGE_SIZE ? page_size / BASE_PAGE_SIZE : 1;
+	unsigned key_count = BASE_KEY_COUNT * scale * scale;
+	mdb_size_t map_size = scale > 1 ? (mdb_size_t)key_count * 16 * 1024 :
+		128UL * 1024 * 1024;
+	assert(mdb_env_set_mapsize(env, map_size) == 0);
 	assert(mdb_env_open(env, dir,
 		envflags | MDB_NOSYNC | MDB_NOLOCK, 0600) == 0);
+	/* Inline integer-key values fill leaves faster than overflow references. */
+	if (integer)
+		value_size = page_size < BASE_PAGE_SIZE ? page_size / 4 : VALUE_BYTES;
+	unsigned max_id = key_count * 2 + 3;
+	unsigned char *present = calloc(max_id, sizeof(*present));
+	uint64_t *versions = calloc(max_id, sizeof(*versions));
+	assert(present && versions);
 	assert(mdb_txn_begin(env, NULL, 0, &txn) == 0);
 	assert(mdb_dbi_open(txn, NULL, MDB_CREATE | dbflags, &dbi) == 0);
 	if (reverse)
 		assert(mdb_set_compare(txn, dbi, reverse_compare) == 0);
 	assert(mdb_cursor_open(txn, dbi, &cursor) == 0);
-	for (unsigned i = 0; i < KEY_COUNT; ++i) {
+	for (unsigned i = 0; i < key_count; ++i) {
 		unsigned id = (i + 1) * 2;
 		put_value(cursor, id, integer, value_size, 0);
 		if (dupsort)
@@ -210,7 +226,8 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 	mdb_cursor_close(cursor);
 	assert(mdb_txn_commit(txn) == 0);
 	assert(mdb_txn_begin(env, NULL, 0, &txn) == 0);
-	assert(mdb_stat(txn, dbi, &stat) == 0 && stat.ms_depth >= 3);
+	assert(mdb_stat(txn, dbi, &stat) == 0);
+	assert(stat.ms_depth >= 3);
 	assert(mdb_cursor_open(txn, dbi, &cursor) == 0);
 	assert(mdb_cursor_open(txn, dbi, &observer) == 0);
 
@@ -218,16 +235,16 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 	 * Each reference starts unpositioned and must search from the root.
 	 */
 	for (unsigned pass = 0; pass < 3; ++pass) {
-		for (unsigned i = 0; i < KEY_COUNT; i += 7) {
+		for (unsigned i = 0; i < key_count; i += 7) {
 			unsigned index = pass == 0 ? i :
-				(pass == 1 ? KEY_COUNT - 1 - i : i * 173 % KEY_COUNT);
+				(pass == 1 ? key_count - 1 - i : i * 173 % key_count);
 			unsigned id = (index + 1) * 2 + (i % 3 == 0);
 			key = test_key(key_buf, id, integer);
 			compare_seek(cursor, key, MDB_SET_RANGE);
 			compare_seek(cursor, key, MDB_SET);
 		}
 	}
-	for (unsigned i = 0; i < KEY_COUNT; i += 127) {
+	for (unsigned i = 0; i < key_count; i += 127) {
 		key = test_key(key_buf, (i + 1) * 2, integer);
 		compare_seek(cursor, key, MDB_SET);
 		for (unsigned level = 0; level + 1 < cursor->mc_top; ++level) {
@@ -241,16 +258,16 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 			}
 		}
 	}
-	for (unsigned id = 0; id < MAX_ID; id += MAX_ID - 1) {
+	for (unsigned id = 0; id < max_id; id += max_id - 1) {
 		key = test_key(key_buf, id, integer);
 		compare_seek(cursor, key, MDB_SET_RANGE);
-		key = test_key(key_buf, KEY_COUNT, integer);
+		key = test_key(key_buf, key_count, integer);
 		compare_seek(cursor, key, MDB_SET);
 	}
 
 	/* A second cursor observes changes to the stack as writes split pages. */
-	for (unsigned i = 0; i < KEY_COUNT; ++i) {
-		unsigned id = (i * 71 % KEY_COUNT + 1) * 2;
+	for (unsigned i = 0; i < key_count; ++i) {
+		unsigned id = (i * 71 % key_count + 1) * 2;
 		uint64_t version = dupsort ? 2 : i + 1;
 		put_value(cursor, id, integer, value_size, version);
 		versions[id] = version;
@@ -262,7 +279,7 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 		compare_seek(observer, key, MDB_SET);
 	}
 	/* Deletions through other cursors can merge pages and shorten paths. */
-	for (unsigned id = 2; id <= KEY_COUNT * 2; id += 4) {
+	for (unsigned id = 2; id <= key_count * 2; id += 4) {
 		key = test_key(key_buf, id, integer);
 		assert(mdb_del(txn, dbi, &key, NULL) == 0);
 		present[id] = 0;
@@ -273,11 +290,11 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 		assert(mdb_txn_begin(env, txn, 0, &child) == 0);
 		MDB_cursor *nested;
 		assert(mdb_cursor_open(child, dbi, &nested) == 0);
-		put_value(nested, MAX_ID - 1, integer, value_size, 0);
+		put_value(nested, max_id - 1, integer, value_size, 0);
 		mdb_cursor_close(nested);
 		assert(mdb_txn_commit(child) == 0);
-		present[MAX_ID - 1] = 1;
-		key = test_key(key_buf, MAX_ID - 1, integer);
+		present[max_id - 1] = 1;
+		key = test_key(key_buf, max_id - 1, integer);
 		compare_seek(cursor, key, MDB_SET);
 	}
 	mdb_cursor_close(observer);
@@ -287,7 +304,7 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 	assert(mdb_cursor_open(txn, dbi, &cursor) == 0);
 	assert(mdb_stat(txn, dbi, &stat) == 0);
 	uint64_t total = 0;
-	for (unsigned id = 0; id < MAX_ID; ++id) {
+	for (unsigned id = 0; id < max_id; ++id) {
 		key = test_key(key_buf, id, integer);
 		int rc = mdb_cursor_get(cursor, &key, &data, MDB_SET);
 		assert(rc == (present[id] ? MDB_SUCCESS : MDB_NOTFOUND));
@@ -320,6 +337,8 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 		}
 	}
 	assert(mdb_stat(txn, dbi, &stat) == 0 && stat.ms_entries == total);
+	free(versions);
+	free(present);
 	mdb_cursor_close(cursor);
 	mdb_txn_abort(txn);
 	mdb_env_close(env);

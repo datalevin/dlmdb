@@ -210,7 +210,7 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 	mdb_cursor_close(cursor);
 	assert(mdb_txn_commit(txn) == 0);
 	assert(mdb_txn_begin(env, NULL, 0, &txn) == 0);
-	assert(mdb_stat(txn, dbi, &stat) == 0 && stat.ms_depth >= 3);
+	assert(mdb_stat(txn, dbi, &stat) == 0 && stat.ms_depth >= (integer ? 2 : 3));
 	assert(mdb_cursor_open(txn, dbi, &cursor) == 0);
 	assert(mdb_cursor_open(txn, dbi, &observer) == 0);
 

@@ -44,7 +44,7 @@ ILIBS	= $(LIBS) $(SHLIBS)
 LINKLIBS	= $(LIBS)
 IPROGS	= dlmdb_stat dlmdb_copy dlmdb_dump dlmdb_load dlmdb_drop
 IDOCS	= mdb_stat.1 mdb_copy.1 mdb_dump.1 mdb_load.1 mdb_drop.1
-PROGS	= $(IPROGS) mtest mtest2 mtest3 mtest4 mtest5 mtest_count mtest_prefix mtest_prefix_rebalance mtest_prefix_generation mtest_reader mtest_cursor_reuse mtest_copy mtest_inmem mtest_leaf2 mtest_overflow mtest_memory mtest_dup_projection count_bench compress_bench cursor_reuse_bench sample_bench dup_iter_bench dup_projection_bench leaf2_bench inmem_bench startup_bench seek_bench
+PROGS	= $(IPROGS) mtest mtest2 mtest3 mtest4 mtest5 mtest_count mtest_prefix mtest_prefix_rebalance mtest_prefix_generation mtest_reader mtest_cursor_reuse mtest_copy mtest_inmem mtest_leaf2 mtest_overflow mtest_memory mtest_dup_projection count_bench compress_bench cursor_reuse_bench sample_bench dup_iter_bench dup_projection_bench leaf2_bench inmem_bench startup_bench seek_bench pagesize_bench
 
 all:	$(ILIBS) $(PROGS)
 
@@ -136,6 +136,9 @@ leaf2_bench:	leaf2_bench.o $(LINKLIBS)
 inmem_bench:	inmem_bench.o $(LINKLIBS)
 startup_bench:	startup_bench.o $(LINKLIBS)
 seek_bench:	seek_bench.o $(LINKLIBS)
+# Includes mdb.c to count each commit's dirty (written) pages.
+pagesize_bench: pagesize_bench.c mdb.c dlmdb.h midl.h midl.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) pagesize_bench.c midl.o $(LDLIBS) -o $@
 mtest6:	mtest6.o $(LINKLIBS)
 mplay:	mplay.o $(LINKLIBS)
 

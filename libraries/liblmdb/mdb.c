@@ -2302,6 +2302,11 @@ struct MDB_env {
 	uint32_t 	me_flags;		/**< @ref mdb_env */
 	unsigned int	me_psize;	/**< DB page size, inited from me_os_psize */
 	unsigned int	me_os_psize;	/**< OS page size, from #GET_PAGESIZE */
+	/** Page size requested by #mdb_env_set_pagesize() for a new DB,
+	 *	or 0 to use #me_os_psize. Kept apart from #me_os_psize, which
+	 *	must stay the real OS page size for msync() and O_DIRECT alignment.
+	 */
+	unsigned int	me_req_psize;
 	unsigned int	me_maxreaders;	/**< size of the reader table */
 	/** Max #MDB_txninfo.%mti_numreaders of interest to #mdb_env_close() */
 	volatile int	me_close_readers;
@@ -8565,6 +8570,23 @@ mdb_env_map(MDB_env *env, void *addr)
 }
 
 int ESECT
+mdb_env_set_pagesize(MDB_env *env, unsigned int size)
+{
+	if (!env || env->me_map)
+		return EINVAL;
+	if (size < 256 || size > MAX_PAGESIZE || (size & (size-1)))
+		return EINVAL;
+#if MDB_MAXKEYSIZE
+	/* A fixed key limit must still fit in a node of the smaller page */
+	if (((((size - PAGEHDRSZ) / MDB_MINKEYS) & -2) - sizeof(indx_t))
+		< MDB_MAXKEYSIZE + NODESIZE + sizeof(MDB_db))
+		return EINVAL;
+#endif
+	env->me_req_psize = size;
+	return MDB_SUCCESS;
+}
+
+int ESECT
 mdb_env_set_mapsize(MDB_env *env, mdb_size_t size)
 {
 	/* If env is already open, caller is responsible for making
@@ -8934,7 +8956,7 @@ mdb_env_open2(MDB_env *env, int prev)
 	if (flags & MDB_INMEMORY) {
 		DPUTS("new mdbenv");
 		newenv = 1;
-		env->me_psize = env->me_os_psize;
+		env->me_psize = env->me_req_psize ? env->me_req_psize : env->me_os_psize;
 		if (env->me_psize > MAX_PAGESIZE)
 			env->me_psize = MAX_PAGESIZE;
 		memset(&meta, 0, sizeof(meta));
@@ -8946,7 +8968,7 @@ mdb_env_open2(MDB_env *env, int prev)
 				return i;
 			DPUTS("new mdbenv");
 			newenv = 1;
-			env->me_psize = env->me_os_psize;
+			env->me_psize = env->me_req_psize ? env->me_req_psize : env->me_os_psize;
 			if (env->me_psize > MAX_PAGESIZE)
 				env->me_psize = MAX_PAGESIZE;
 			memset(&meta, 0, sizeof(meta));

@@ -993,6 +993,23 @@ int  mdb_env_get_maxreaders(MDB_env *env, unsigned int *readers);
 	 */
 int  mdb_env_set_maxdbs(MDB_env *env, MDB_dbi dbs);
 
+	/** @brief Set the page size used when creating a new environment.
+	 *
+	 * By default a new environment uses the OS page size. The page size
+	 * is recorded in the environment's meta pages, so this only affects
+	 * environments created by the following #mdb_env_open(); an existing
+	 * environment always keeps the page size it was created with. Larger
+	 * pages give shallower trees and keep larger items inline, at the cost
+	 * of writing a whole page for every modified page in a transaction.
+	 * This must be called between #mdb_env_create() and #mdb_env_open().
+	 * @param[in] env An environment handle returned by #mdb_env_create()
+	 * @param[in] size The page size in bytes: a power of 2 from 256 up to
+	 * 32768 (65536 when built with #MDB_DEVEL).
+	 * @return A non-zero error value on failure and 0 on success. EINVAL
+	 * is returned for an invalid size or if the environment is already open.
+	 */
+int  mdb_env_set_pagesize(MDB_env *env, unsigned int size);
+
 	/** @brief Get the maximum size of keys and #MDB_DUPSORT data we can write.
 	 *
 	 * Depends on the compile-time constant #MDB_MAXKEYSIZE. Default 511.

@@ -1137,6 +1137,24 @@ mdb_size_t mdb_txn_id(MDB_txn *txn);
 	 */
 int  mdb_txn_commit(MDB_txn *txn);
 
+	/** Callback for #mdb_txn_commit_gated. Return zero to allow publication. */
+typedef int MDB_commit_gate(void *ctx);
+
+	/** @brief Commit a write transaction after an external publication check.
+	 * After writing the data pages and performing any required data sync,
+	 * call gate(ctx) on the owner thread before writing the meta page.
+	 * The transaction still owns the writer lock. The callback must not
+	 * use this transaction or attempt to acquire another writer.
+	 * A nonzero callback result aborts the transaction and is returned
+	 * verbatim. Earlier commit failures bypass the callback. An empty
+	 * writer also calls the gate once before successful completion.
+	 * As with #mdb_txn_commit, the transaction is consumed on return.
+	 * A non-NULL gate requires a top-level write transaction; a read-only
+	 * or nested transaction is aborted with EINVAL. A NULL gate is
+	 * equivalent to #mdb_txn_commit.
+	 */
+int  mdb_txn_commit_gated(MDB_txn *txn, MDB_commit_gate *gate, void *ctx);
+
 	/** @brief Abandon all the operations of the transaction instead of saving them.
 	 *
 	 * The transaction handle is freed. It and its cursors must not be used

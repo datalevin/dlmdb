@@ -7830,7 +7830,7 @@ static int ESECT mdb_env_share_locks(MDB_env *env, int *excl);
 static int ESECT mdb_env_setup_inmem_locks(MDB_env *env);
 
 static int
-_mdb_txn_commit(MDB_txn *txn)
+_mdb_txn_commit(MDB_txn *txn, MDB_commit_gate *gate, void *ctx)
 {
 	int		rc;
 	unsigned int i, end_mode;
@@ -7842,8 +7842,13 @@ _mdb_txn_commit(MDB_txn *txn)
 	/* mdb_txn_end() mode for a commit which writes nothing */
 	end_mode = MDB_END_EMPTY_COMMIT|MDB_END_UPDATE|MDB_END_SLOT|MDB_END_FREE;
 
+	if (gate && (txn->mt_parent || (txn->mt_flags & MDB_TXN_RDONLY))) {
+		rc = EINVAL;
+		goto fail;
+	}
+
 	if (txn->mt_child) {
-		rc = _mdb_txn_commit(txn->mt_child);
+		rc = _mdb_txn_commit(txn->mt_child, NULL, NULL);
 		if (rc)
 			goto fail;
 	}
@@ -8005,8 +8010,11 @@ _mdb_txn_commit(MDB_txn *txn)
 	mdb_cursors_close(txn, 0);
 
 	if (!txn->mt_u.dirty_list[0].mid &&
-		!(txn->mt_flags & (MDB_TXN_DIRTY|MDB_TXN_SPILLS)))
+		!(txn->mt_flags & (MDB_TXN_DIRTY|MDB_TXN_SPILLS))) {
+		if (gate && (rc = gate(ctx)) != MDB_SUCCESS)
+			goto fail;
 		goto done;
+	}
 
 	DPRINTF(("committing txn %"Yu" %p on mdbenv %p, root page %"Yu,
 	    txn->mt_txnid, (void*)txn, (void*)env, txn->mt_dbs[MAIN_DBI].md_root));
@@ -8051,6 +8059,8 @@ _mdb_txn_commit(MDB_txn *txn)
 	if (!F_ISSET(txn->mt_flags, MDB_TXN_NOSYNC) &&
 		(rc = mdb_env_sync0(env, 0, txn->mt_next_pgno)))
 		goto fail;
+	if (gate && (rc = gate(ctx)) != MDB_SUCCESS)
+		goto fail;
 	if ((rc = mdb_env_write_meta(txn)))
 		goto fail;
 	end_mode = MDB_END_COMMITTED|MDB_END_UPDATE;
@@ -8077,7 +8087,13 @@ int
 mdb_txn_commit(MDB_txn *txn)
 {
 	MDB_TRACE(("%p", txn));
-	return _mdb_txn_commit(txn);
+	return _mdb_txn_commit(txn, NULL, NULL);
+}
+
+int
+mdb_txn_commit_gated(MDB_txn *txn, MDB_commit_gate *gate, void *ctx)
+{
+	return _mdb_txn_commit(txn, gate, ctx);
 }
 
 /** Read the environment parameters of a DB environment before

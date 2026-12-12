@@ -523,6 +523,32 @@ model_cases(void) {
 	}
 }
 
+/* Exercise both short spans together, including unaligned destinations,
+ * empty spans and the first length that falls back to memcpy. */
+static void
+short_copy_cases(void) {
+	enum { MAX_SPAN = 17 };
+	unsigned char trunk[MAX_SPAN], tail[MAX_SPAN], buf[2 * MAX_SPAN + 2];
+	for (size_t i = 0; i < MAX_SPAN; i++) {
+		trunk[i] = (unsigned char)(i + 1);
+		tail[i] = (unsigned char)(0xff - i);
+	}
+	for (size_t prefix = 0; prefix <= MAX_SPAN; prefix++) {
+		for (size_t suffix = 0; suffix <= MAX_SPAN; suffix++) {
+			MDB_key_parts parts = {
+				prefix ? trunk + (MAX_SPAN - prefix) : NULL, prefix,
+				tail + (MAX_SPAN - suffix), suffix
+			};
+			memset(buf, 0, sizeof(buf));
+			mdb_leaf_copy_parts(buf + 1, &parts);
+			if (prefix)
+				assert(!memcmp(buf + 1, parts.prefix, prefix));
+			assert(!memcmp(buf + 1 + prefix, parts.suffix, suffix));
+			assert(buf[0] == 0 && buf[1 + prefix + suffix] == 0);
+		}
+	}
+}
+
 static void
 format_cases(void) {
 	unsigned char trunk_bytes[220], value[230], encoded[256], decoded[511];
@@ -675,6 +701,7 @@ int
 main(void) {
 	model_cases();
 	large_configured_keys();
+	short_copy_cases();
 	format_cases();
 	invalid_selectors();
 	unsupported_databases();

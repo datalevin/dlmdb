@@ -1475,6 +1475,35 @@ raw:
 	return MDB_SUCCESS;
 }
 
+/* Fixed-size memcpy lets the compiler inline unaligned loads and stores.
+ * The head and tail may overlap within a span, but never cross its ends. */
+static inline void
+mdb_copy_key_span(unsigned char *dst, const unsigned char *src, size_t len)
+{
+	if (len > 16) {
+		memcpy(dst, src, len);
+	} else if (len >= 8) {
+		memcpy(dst, src, 8);
+		memcpy(dst + (len - 8), src + (len - 8), 8);
+	} else if (len >= 4) {
+		memcpy(dst, src, 4);
+		memcpy(dst + (len - 4), src + (len - 4), 4);
+	} else if (len >= 2) {
+		memcpy(dst, src, 2);
+		dst[len - 1] = src[len - 1];
+	} else if (len) {
+		*dst = *src;
+	}
+}
+
+static inline void
+mdb_leaf_copy_parts(unsigned char *dst, const MDB_key_parts *parts)
+{
+	mdb_copy_key_span(dst, parts->prefix, parts->prefix_len);
+	mdb_copy_key_span(dst + parts->prefix_len, parts->suffix,
+	    parts->suffix_len);
+}
+
 static int
 mdb_leaf_decode_key(const MDB_val *trunk, const unsigned char *encoded,
 	size_t encoded_len, MDB_val *out, void *buf, size_t buf_size,
@@ -1492,11 +1521,7 @@ mdb_leaf_decode_key(const MDB_val *trunk, const unsigned char *encoded,
 	}
 	if (out->mv_size > buf_size)
 		return MDB_BAD_VALSIZE;
-	if (parts.prefix_len)
-		memcpy(buf, parts.prefix, parts.prefix_len);
-	if (parts.suffix_len)
-		memcpy((unsigned char *)buf + parts.prefix_len,
-		    parts.suffix, parts.suffix_len);
+	mdb_leaf_copy_parts(buf, &parts);
 	out->mv_data = buf;
 	return MDB_SUCCESS;
 }
@@ -15224,11 +15249,7 @@ mdb_dup_project_store(MDB_dup_projector *p, const MDB_key_parts *parts,
 		p->arena = arena;
 		p->arena_cap = cap;
 	}
-	if (parts->prefix_len)
-		memcpy(p->arena + p->arena_used, parts->prefix, parts->prefix_len);
-	if (parts->suffix_len)
-		memcpy(p->arena + p->arena_used + parts->prefix_len,
-		    parts->suffix, parts->suffix_len);
+	mdb_leaf_copy_parts(p->arena + p->arena_used, parts);
 	p->offsets[slot] = p->arena_used;
 	p->arena_used = need;
 	values[slot].mv_size = n;

@@ -272,6 +272,39 @@ DUPSORT operations are 1.06–1.39x faster in these medians. Unique-key inserts,
 deletes, and reinserts are slower, while updates and random reads benefit;
 the space saving does not imply that every operation becomes faster.
 
+### Reconstructing short keys and duplicate values
+
+When reconstructing a key, DLMDB copies the shared prefix and the remaining
+suffix separately. For each span of 1–16 bytes, fixed-size copies let the
+compiler inline the loads and stores. Longer spans use a variable-length
+`memcpy`. The ordinary leaf decoder and
+[selective duplicate projection](duplicate-projection.md) share this
+optimization. The on-disk format and cursor API are unchanged.
+
+The bundled benchmarks exercise short duplicate values and random reads.
+
+```sh
+make dup_projection_bench compress_bench
+./dup_projection_bench 50000 20 15 7 1
+./compress_bench -n 200000 -r 200000 -p 16 -v 64 -m 512 -s 42 -R 1000 -L 256
+```
+
+Selecting seven of twenty 15-byte duplicates in a 1 GiB in-memory map took
+164 ns per entity before and 136 ns after with Clang. Warm compressed random
+reads in a 512 MiB map showed mixed results over 16 pairs per compiler,
+alternating build order. Median paired time fell 0.76% with Clang and rose
+0.95% with GCC 16.2. These exact `mdb_get` lookups compared encoded keys
+directly and never called the new copy routine.
+
+### Ordered entity lookup experiment
+
+A separate caller-side experiment shuffled 250,000 distinct entity keys,
+sorted each batch by key, then restored results to the original request
+order. With the short-copy build, sorting all keys together reduced median
+time from 412 to 270 ms on TPC-H and from 303 to 233 ms on JCC-H. Timings
+include sorting, preparing each duplicate list and copying one attribute
+per entity. Batches of 256 keys took 5.2% longer on JCC-H.
+
 ## LEAF2 read-side specialization
 
 LEAF2 format stores fixed size values in DUPSORT, used in Datalog AVE index.

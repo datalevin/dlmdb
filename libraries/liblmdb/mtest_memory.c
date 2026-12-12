@@ -358,6 +358,36 @@ static void allocation_failure_test(int nested) {
 	close_env(env, dir);
 }
 
+static void key_batch_failure_test(void) {
+	char dir[] = "/tmp/dlmdb-key-batch-oom-XXXXXX";
+	MDB_env *env = open_env(dir);
+	MDB_dbi dbi = populate(env, MDB_PREFIX_COMPRESSION, 3);
+	MDB_txn *txn;
+	MDB_cursor *cur;
+	MDB_val keys[] = {{4, "wide"}, {4, "miss"}, {4, "wide"}};
+	assert(mdb_txn_begin(env, NULL, MDB_RDONLY, &txn) == 0);
+	assert(mdb_cursor_open(txn, dbi, &cur) == 0);
+	size_t blocks = live_blocks, bytes = live_bytes;
+	int fault;
+	for (fault = 0; fault < 16; fault++) {
+		MDB_key_batch *batch;
+		failed_allocation = 0;
+		fail_after = fault;
+		int rc = mdb_key_batch_create(&batch, cur, keys, 3);
+		fail_after = -1;
+		assert(rc == (failed_allocation ? ENOMEM : 0));
+		assert((batch == NULL) == failed_allocation);
+		mdb_key_batch_destroy(batch);
+		check_live(blocks, bytes);
+		if (!failed_allocation)
+			break;
+	}
+	assert(fault > 0 && fault < 16);
+	mdb_cursor_close(cur);
+	mdb_txn_abort(txn);
+	close_env(env, dir);
+}
+
 /* Fail every projector allocation, including growth after earlier matches.
  * A failed projection must leave its handle reusable and leak no storage. */
 static void projection_failure_test(void) {
@@ -601,6 +631,7 @@ int main(int argc, char **argv) {
 	RUN("nested-cached-commit", nested_test(1, 1));
 	RUN("nested-cached-abort", nested_test(0, 1));
 	RUN("list-oom", allocation_failure_test(0));
+	RUN("key-batch-oom", key_batch_failure_test());
 	RUN("projection-oom", projection_failure_test());
 	RUN("nested-begin-oom", allocation_failure_test(1));
 	RUN("env-open-oom", env_failure_test(0));

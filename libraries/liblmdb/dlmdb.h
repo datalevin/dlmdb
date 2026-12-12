@@ -1685,6 +1685,36 @@ MDB_dbi mdb_cursor_dbi(MDB_cursor *cursor);
 int  mdb_cursor_get(MDB_cursor *cursor, MDB_val *key, MDB_val *data,
 			    MDB_cursor_op op);
 
+	/** An ordered set of exact key lookups on a read-only cursor. */
+typedef struct MDB_key_batch MDB_key_batch;
+
+	/** @brief Prepare exact lookups in database key order.
+	 * The batch borrows the cursor, the key array and its bytes. Keep the
+	 * inputs unchanged and the cursor and read transaction live until
+	 * #mdb_key_batch_destroy(). Do not use cursor scratch buffers as inputs.
+	 * Keys must meet the same requirements as #MDB_SET. An empty batch
+	 * accepts NULL keys. The database comparator defines order and equality.
+	 * Returns #MDB_INCOMPATIBLE for a write cursor. On failure *out is NULL.
+	 */
+int mdb_key_batch_create(MDB_key_batch **out, MDB_cursor *cursor,
+		const MDB_val *keys, size_t count);
+
+	/** @brief Position the cursor on the next distinct matching key.
+	 * Missing keys are skipped. On success key receives the first input
+	 * key in the group. Optional data receives the first value as with
+	 * #MDB_SET. The cursor can be used for duplicate reads before advancing.
+	 * Optional indices and count describe the zero-based input positions
+	 * of this key in original order. The indices belong to the batch and
+	 * remain valid until destruction. Pass NULL for unneeded outputs.
+	 * Returns #MDB_NOTFOUND at exhaustion. Other errors leave the failing
+	 * group pending. Ignore outputs on any nonzero return.
+	 */
+int mdb_key_batch_next(MDB_key_batch *batch, MDB_val *key, MDB_val *data,
+		const size_t **indices, size_t *count);
+
+	/** @brief Free the batch, leaving the caller's cursor open. NULL is safe. */
+void mdb_key_batch_destroy(MDB_key_batch *batch);
+
 	/** @brief Store by cursor.
 	 *
 	 * This function stores key/data pairs into the database.

@@ -15509,6 +15509,213 @@ mdb_cursor_project_dup(MDB_cursor *mc, MDB_dup_projector *p,
 	return rc;
 }
 
+struct MDB_key_batch {
+	MDB_cursor *cursor;
+	const MDB_val *keys;
+	size_t *order;
+	size_t count;
+	size_t next;
+};
+
+/* Both sorts move only indices and preserve input order within each group.
+ * Poll during long passes, including when all requests name the same key. */
+#define MDB_BATCH_POLL_MASK 4095
+
+static int
+mdb_key_batch_merge(MDB_key_batch *batch, size_t *tmp)
+{
+	MDB_cursor *mc = batch->cursor;
+	MDB_cmp_func *cmp = mc->mc_dbx->md_cmp;
+	const MDB_val *keys = batch->keys;
+	size_t n = batch->count, *src = batch->order;
+
+	for (size_t width = 1; width < n; width *= 2) {
+		for (size_t lo = 0; lo < n; lo += 2 * width) {
+			size_t mid = lo + width < n ? lo + width : n;
+			size_t hi = mid + width < n ? mid + width : n;
+			size_t a = lo, b = mid;
+			for (size_t i = lo; i < hi; i++) {
+				if (!(i & MDB_BATCH_POLL_MASK) &&
+				    mdb_txn_check_interrupt(mc->mc_txn))
+					return EINTR;
+				if (b == hi || (a < mid &&
+				    cmp(&keys[src[a]], &keys[src[b]]) <= 0))
+					tmp[i] = src[a++];
+				else
+					tmp[i] = src[b++];
+			}
+		}
+		size_t *swap = src;
+		src = tmp;
+		tmp = swap;
+	}
+	if (src != batch->order)
+		memcpy(batch->order, src, n * sizeof(*src));
+	return MDB_SUCCESS;
+}
+
+/* For short fixed-width byte strings, stable least-significant-byte
+ * passes produce memcmp order. Skip bytes shared by the entire batch. */
+static int
+mdb_key_batch_radix(MDB_key_batch *batch, size_t *tmp)
+{
+	const MDB_val *keys = batch->keys;
+	const unsigned char *first = keys[0].mv_data;
+	MDB_txn *txn = batch->cursor->mc_txn;
+	size_t n = batch->count, *src = batch->order;
+
+	for (size_t byte = keys[0].mv_size; byte-- > 0;) {
+		size_t offsets[256] = {0}, pos = 0;
+		for (size_t i = 0; i < n; i++) {
+			if (!(i & MDB_BATCH_POLL_MASK) && mdb_txn_check_interrupt(txn))
+				return EINTR;
+			const unsigned char *p = keys[i].mv_data;
+			offsets[p[byte]]++;
+		}
+		if (offsets[first[byte]] == n)
+			continue;
+		for (size_t i = 0; i < 256; i++) {
+			size_t count = offsets[i];
+			offsets[i] = pos;
+			pos += count;
+		}
+		for (size_t i = 0; i < n; i++) {
+			if (!(i & MDB_BATCH_POLL_MASK) && mdb_txn_check_interrupt(txn))
+				return EINTR;
+			const unsigned char *p = keys[src[i]].mv_data;
+			tmp[offsets[p[byte]]++] = src[i];
+		}
+		size_t *swap = src;
+		src = tmp;
+		tmp = swap;
+	}
+	if (src != batch->order)
+		memcpy(batch->order, src, n * sizeof(*src));
+	return MDB_SUCCESS;
+}
+
+int
+mdb_key_batch_create(MDB_key_batch **out, MDB_cursor *mc,
+	const MDB_val *keys, size_t count)
+{
+	MDB_key_batch *batch;
+	MDB_cmp_func *cmp;
+	int sorted = 1, fixed = 1, rc;
+
+	if (!out)
+		return EINVAL;
+	*out = NULL;
+	if (!mc || (count && !keys) || count > SIZE_MAX / sizeof(*keys))
+		return EINVAL;
+	if (mc->mc_txn->mt_flags & MDB_TXN_BLOCKED)
+		return MDB_BAD_TXN;
+	if (!(mc->mc_txn->mt_flags & MDB_TXN_RDONLY))
+		return MDB_INCOMPATIBLE;
+	cmp = mc->mc_dbx->md_cmp;
+	for (size_t i = 0; i < count; i++) {
+		size_t len = keys[i].mv_size;
+		if (!(i & MDB_BATCH_POLL_MASK) && mdb_txn_check_interrupt(mc->mc_txn))
+			return EINTR;
+		if (!len || len > ENV_MAXKEY(mc->mc_txn->mt_env))
+			return MDB_BAD_VALSIZE;
+		if (!keys[i].mv_data)
+			return EINVAL;
+		if (len != keys[0].mv_size)
+			fixed = 0;
+		if (cmp == mdb_cmp_cint && (!fixed ||
+		    (len != sizeof(unsigned int) && len != sizeof(mdb_size_t))))
+			return MDB_BAD_VALSIZE;
+		if (sorted && i && cmp(&keys[i - 1], &keys[i]) > 0)
+			sorted = 0;
+	}
+
+	batch = calloc(1, sizeof(*batch));
+	if (!batch)
+		return ENOMEM;
+	batch->cursor = mc;
+	batch->keys = keys;
+	batch->count = count;
+	if (count) {
+		batch->order = malloc(count * sizeof(*batch->order));
+		if (!batch->order) {
+			free(batch);
+			return ENOMEM;
+		}
+		for (size_t i = 0; i < count; i++) {
+			if (!(i & MDB_BATCH_POLL_MASK) &&
+			    mdb_txn_check_interrupt(mc->mc_txn)) {
+				mdb_key_batch_destroy(batch);
+				return EINTR;
+			}
+			batch->order[i] = i;
+		}
+	}
+	if (!sorted) {
+		size_t *tmp = malloc(count * sizeof(*tmp));
+		if (!tmp)
+			rc = ENOMEM;
+		else if (cmp == mdb_cmp_memn && fixed &&
+		    keys[0].mv_size <= 8 && count >= 256)
+			rc = mdb_key_batch_radix(batch, tmp);
+		else
+			rc = mdb_key_batch_merge(batch, tmp);
+		free(tmp);
+		if (rc) {
+			mdb_key_batch_destroy(batch);
+			return rc;
+		}
+	}
+	*out = batch;
+	return MDB_SUCCESS;
+}
+
+int
+mdb_key_batch_next(MDB_key_batch *batch, MDB_val *key, MDB_val *data,
+	const size_t **indices, size_t *count)
+{
+	if (!batch)
+		return EINVAL;
+	MDB_cursor *mc = batch->cursor;
+	if (mc->mc_txn->mt_flags & MDB_TXN_BLOCKED)
+		return MDB_BAD_TXN;
+	MDB_cmp_func *cmp = mc->mc_dbx->md_cmp;
+	while (batch->next < batch->count) {
+		size_t start = batch->next, end = start + 1;
+		MDB_val k = batch->keys[batch->order[start]];
+		int rc;
+		while (end < batch->count &&
+		    !cmp(&k, &batch->keys[batch->order[end]])) {
+			if (!(end & MDB_BATCH_POLL_MASK) &&
+			    mdb_txn_check_interrupt(mc->mc_txn))
+				return EINTR;
+			end++;
+		}
+		rc = mdb_cursor_get(mc, &k, data, MDB_SET);
+		if (rc && rc != MDB_NOTFOUND)
+			return rc;
+		batch->next = end;
+		if (rc == MDB_NOTFOUND)
+			continue;
+		if (key)
+			*key = k;
+		if (indices)
+			*indices = batch->order + start;
+		if (count)
+			*count = end - start;
+		return MDB_SUCCESS;
+	}
+	return MDB_NOTFOUND;
+}
+
+void
+mdb_key_batch_destroy(MDB_key_batch *batch)
+{
+	if (batch) {
+		free(batch->order);
+		free(batch);
+	}
+}
+
 void
 mdb_cursor_close(MDB_cursor *mc)
 {

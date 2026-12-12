@@ -14,6 +14,7 @@ features:
 * Prefix compression.
 * DUPSORT iteration optimization.
 * [Selective duplicate projection](duplicate-projection.md).
+* [Sorted key batches](#sorted-key-batches) with one lookup per distinct key.
 * More robust interrupt handling.
 * True in-memory mode (`MDB_INMEMORY`).
 * Various performance optimizations.
@@ -296,7 +297,51 @@ alternating build order. Median paired time fell 0.76% with Clang and rose
 0.95% with GCC 16.2. These exact `mdb_get` lookups compared encoded keys
 directly and never called the new copy routine.
 
-### Ordered entity lookup experiment
+## Sorted key batches
+
+`mdb_key_batch_create` takes a read-only cursor and an array of `MDB_val`
+keys. `mdb_key_batch_next` seeks each distinct key once, skips misses and
+returns matches in database comparator order. Already sorted input skips
+sorting. The batch borrows the cursor, input array and key bytes. Keep the
+transaction and cursor open and the inputs unchanged until destruction.
+
+For example, requests `[42, 7, 42, 99]` with key 99 absent yield 7 and 42
+in numeric order when the database uses `MDB_INTEGERKEY`. A set consumer
+can process each match immediately. A join can request the original positions
+to apply the result for 42 to both input rows 0 and 2.
+
+```c
+MDB_key_batch *batch;
+MDB_val key, value;
+const size_t *positions;
+size_t n;
+int rc = mdb_key_batch_create(&batch, cursor, keys, key_count);
+if (rc)
+    return rc;
+while ((rc = mdb_key_batch_next(batch, &key, &value, &positions, &n)) == 0) {
+    /* Consume the match once, or join it to input rows positions[0..n-1]. */
+}
+mdb_key_batch_destroy(batch);
+return rc == MDB_NOTFOUND ? MDB_SUCCESS : rc;
+```
+
+Pass `NULL, NULL` for the last two arguments when input positions are
+unnecessary. Equality follows the database comparator. The returned key is
+the first request in its group. For `MDB_DUPSORT`, `value` is the first
+duplicate. To read more, use `mdb_cursor_list_dup` or
+[`mdb_cursor_project_dup`](duplicate-projection.md) on the same cursor
+before advancing. Only requests are deduplicated. Stored duplicates and
+tuple-specific conditions still apply to each matching input row.
+
+### Ordered entity lookups
+
+On the TPC-H and JCC-H SF1 stores, one batch of 250,000 shuffled EAV
+requests took about 30% less time than individual `MDB_SET` lookups with
+distinct IDs. With 62,500 IDs repeated four times each, it took about 77%
+less time. Both paths projected one attribute and produced matching
+checksums weighted by request count. Batch time includes sorting. The
+measurements exclude JVM work and join output assembly. These are medians
+of six alternating passes on an Apple M3 Pro with Apple Clang 21 at `-O2`.
 
 A separate caller-side experiment shuffled 250,000 distinct entity keys,
 sorted each batch by key, then restored results to the original request

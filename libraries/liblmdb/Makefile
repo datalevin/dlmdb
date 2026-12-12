@@ -44,7 +44,7 @@ ILIBS	= $(LIBS) $(SHLIBS)
 LINKLIBS	= $(LIBS)
 IPROGS	= dlmdb_stat dlmdb_copy dlmdb_dump dlmdb_load dlmdb_drop
 IDOCS	= mdb_stat.1 mdb_copy.1 mdb_dump.1 mdb_load.1 mdb_drop.1
-PROGS	= $(IPROGS) mtest mtest2 mtest3 mtest4 mtest5 mtest_count mtest_prefix mtest_prefix_rebalance mtest_prefix_generation mtest_reader mtest_cursor_reuse mtest_copy mtest_commit_gate mtest_inmem mtest_leaf2 mtest_overflow mtest_memory mtest_dup_projection count_bench compress_bench cursor_reuse_bench sample_bench dup_iter_bench dup_projection_bench leaf2_bench inmem_bench startup_bench seek_bench pagesize_bench
+PROGS	= $(IPROGS) mtest mtest2 mtest3 mtest4 mtest5 mtest_count mtest_prefix mtest_prefix_rebalance mtest_prefix_generation mtest_reader mtest_cursor_reuse mtest_copy mtest_commit_gate mtest_inmem mtest_leaf2 mtest_overflow mtest_memory mtest_dup_projection mtest_key_batch count_bench compress_bench cursor_reuse_bench sample_bench dup_iter_bench dup_projection_bench leaf2_bench inmem_bench startup_bench seek_bench pagesize_bench
 
 all:	$(ILIBS) $(PROGS)
 
@@ -83,6 +83,7 @@ test:	all
 	./mtest_overflow
 	./mtest_memory
 	./mtest_dup_projection
+	./mtest_key_batch
 
 libdlmdb.a:	mdb.o midl.o
 	$(AR) rs $@ mdb.o midl.o
@@ -104,6 +105,7 @@ mtest3:	mtest3.o $(LINKLIBS)
 mtest4:	mtest4.o $(LINKLIBS)
 mtest5:	mtest5.o $(LINKLIBS)
 mtest_count:	mtest_count.o $(LINKLIBS)
+mtest_key_batch: mtest_key_batch.o $(LINKLIBS)
 mtest_prefix:	mtest_prefix.o $(LINKLIBS)
 # Include the production prefix regressions with test-only rebalance counters.
 mtest_prefix_rebalance: mtest_prefix_rebalance.c mtest_prefix.c mdb.c dlmdb.h midl.h midl.o

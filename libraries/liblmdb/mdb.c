@@ -12568,6 +12568,7 @@ _mdb_cursor_put(MDB_cursor *mc, MDB_val *key, MDB_val *data,
 	int64_t insert_data;
 	int split_performed = 0;
 	int inline_pair_ready = 0;
+	indx_t inline_pair_index = 0;
 	int inline_ready_new_dupdata = 0;
 	int bulk_multiple = 0;
 	int64_t multiple_value_delta = 0;
@@ -12949,6 +12950,7 @@ more:
 					if (rc2 != MDB_SUCCESS)
 						return rc2;
 					inline_pair_ready = 1;
+					inline_pair_index = insert_index;
 					inline_ready_new_dupdata = 1;
 					inline_ready_added = 1;
 					dkey.mv_size = 0;
@@ -13331,6 +13333,9 @@ finish_put:
 				MDB_cursor *mxcur = &mc->mc_xcursor->mx_cursor;
 				mxcur->mc_ki[0] = NUMKEYS(mxcur->mc_pg[0]) - 1;
 				mxcur->mc_flags |= C_EOF;
+			} else {
+				/* init1 starts at zero. The new value can sort second. */
+				mc->mc_xcursor->mx_cursor.mc_ki[0] = inline_pair_index;
 			}
 			{
 				MDB_cursor *m2;
@@ -13348,6 +13353,10 @@ finish_put:
 					if (m2->mc_ki[i] == mc->mc_ki[i]) {
 						mdb_xcursor_init2(m2, mx,
 						    inline_ready_new_dupdata);
+						/* Other cursors stay on the original value. */
+						if (!bulk_multiple)
+							m2->mc_xcursor->mx_cursor.mc_ki[0] =
+							    1 - inline_pair_index;
 					} else if (!insert_key) {
 						XCURSOR_REFRESH(m2, i, mp);
 					}

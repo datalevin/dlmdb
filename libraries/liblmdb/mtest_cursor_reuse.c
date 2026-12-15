@@ -177,6 +177,53 @@ static void same_leaf_test(unsigned count, unsigned dbflags, int reverse) {
 	assert(rmdir(dir) == 0);
 }
 
+/* Converting a single value to inline duplicates must leave the writer
+ * on the new value and an existing cursor on the original value.
+ */
+static void inline_duplicate_test(unsigned dbflags) {
+	MDB_env *env;
+	MDB_txn *txn;
+	MDB_dbi dbi;
+	MDB_cursor *writer, *observer;
+	static const struct {
+		unsigned flags;
+		char *values;
+		const char *current;
+	} cases[] = {
+		{MDB_APPENDDUP, "00000003", "00000003"},
+		{0, "00000003", "00000003"},
+		{0, "00000001", "00000001"},
+		{MDB_MULTIPLE | MDB_APPENDDUP, "0000000300000004", "00000004"}
+	};
+
+	assert(mdb_env_create(&env) == 0);
+	assert(mdb_env_open(env, NULL, MDB_INMEMORY, 0600) == 0);
+	assert(mdb_txn_begin(env, NULL, 0, &txn) == 0);
+	assert(mdb_dbi_open(txn, NULL, MDB_DUPSORT | dbflags, &dbi) == 0);
+	assert(mdb_cursor_open(txn, dbi, &writer) == 0);
+	assert(mdb_cursor_open(txn, dbi, &observer) == 0);
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		char id = 'a' + i;
+		MDB_val key = {1, &id}, original = {8, "00000002"}, k, v;
+		MDB_val values[] = {{8, cases[i].values}, {2, NULL}};
+		if ((cases[i].flags & MDB_MULTIPLE) && !(dbflags & MDB_DUPFIXED))
+			continue;
+		assert(mdb_cursor_put(writer, &key, &original, 0) == 0);
+		assert(mdb_cursor_get(observer, &key, &v, MDB_SET) == 0);
+		assert(mdb_cursor_put(writer, &key, values, cases[i].flags) == 0);
+		assert(mdb_cursor_get(writer, &k, &v, MDB_GET_CURRENT) == 0);
+		assert(k.mv_size == 1 && *(char *)k.mv_data == id);
+		assert(v.mv_size == 8 && !memcmp(v.mv_data, cases[i].current, 8));
+		assert(mdb_cursor_get(observer, &k, &v, MDB_GET_CURRENT) == 0);
+		assert(k.mv_size == 1 && *(char *)k.mv_data == id);
+		assert(v.mv_size == 8 && !memcmp(v.mv_data, original.mv_data, 8));
+	}
+	mdb_cursor_close(observer);
+	mdb_cursor_close(writer);
+	mdb_txn_abort(txn);
+	mdb_env_close(env);
+}
+
 static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 	char dir[] = "/tmp/dlmdb-cursor-reuse-XXXXXX", file[256];
 	MDB_env *env;
@@ -349,6 +396,10 @@ static void reuse_test(unsigned dbflags, unsigned envflags, int reverse) {
 
 int main(void) {
 	const unsigned sizes[] = {2, 3, 8};
+	inline_duplicate_test(MDB_COUNTED | MDB_PREFIX_COMPRESSION | MDB_DUPFIXED);
+	inline_duplicate_test(MDB_DUPFIXED);
+	inline_duplicate_test(MDB_PREFIX_COMPRESSION);
+	inline_duplicate_test(0);
 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
 		same_leaf_test(sizes[i], 0, 0);
 		same_leaf_test(sizes[i], MDB_COUNTED, 0);

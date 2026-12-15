@@ -2510,7 +2510,7 @@ static int  mdb_node_add(MDB_cursor *mc, indx_t indx,
  		    MDB_val *key, MDB_val *data, pgno_t pgno, unsigned int flags,
  		    MDB_page *child_hint, uint64_t count_hint);
 static void mdb_node_del(MDB_cursor *mc, int ksize);
-static void mdb_node_shrink(MDB_page *mp, indx_t indx);
+static void mdb_node_shrink(MDB_page *mp, indx_t indx, size_t replacement_size);
 static int	mdb_node_move(MDB_cursor *csrc, MDB_cursor *cdst, int fromleft);
 static int  mdb_node_read(MDB_cursor *mc, MDB_node *leaf, MDB_val *data);
 static size_t	mdb_leaf_size(MDB_env *env, MDB_page *mp, indx_t indx, MDB_val *key, MDB_val *data, int prefix_enabled);
@@ -3149,7 +3149,7 @@ mdb_prefix_stride_entry_rebuild(MDB_cursor *mc, MDB_page *mp,
 }
 
 static int
-mdb_prefix_stride_prepare(MDB_cursor *mc, MDB_page *mp,
+mdb_prefix_stride_prepare(MDB_cursor *mc, MDB_page *mp, int cached_only,
 	MDB_prefix_stride_entry **out)
 {
 	if (out)
@@ -3163,18 +3163,25 @@ mdb_prefix_stride_prepare(MDB_cursor *mc, MDB_page *mp,
 	if (!IS_LEAF(mp) || IS_LEAF2(mp))
 		return MDB_SUCCESS;
 
-	MDB_prefix_scratch *scratch = &mc->mc_txn->mt_prefix;
+	MDB_prefix_stride_cache *cache = &mc->mc_txn->mt_prefix.stride_cache;
 	MDB_prefix_stride_entry *entry = NULL;
-	int rc = mdb_prefix_stride_entry_acquire(&scratch->stride_cache,
-	    mp->mp_pgno, &entry);
-	if (rc != MDB_SUCCESS)
-		return rc;
+	int rc;
+	if (cached_only) {
+		entry = mdb_prefix_stride_entry_find_slot(cache->entries,
+		    cache->capacity, mp->mp_pgno);
+	} else {
+		rc = mdb_prefix_stride_entry_acquire(cache, mp->mp_pgno, &entry);
+		if (rc != MDB_SUCCESS)
+			return rc;
+	}
 	if (!entry)
 		return MDB_SUCCESS;
 
-	if (entry->valid != scratch->stride_cache.generation ||
+	if (!entry->valid || entry->valid != cache->generation ||
 	    entry->count != NUMKEYS(mp)) {
 		entry->valid = 0;
+		if (cached_only)
+			return MDB_SUCCESS;
 		rc = mdb_prefix_stride_entry_rebuild(mc, mp, entry);
 		if (rc != MDB_SUCCESS)
 			return rc;
@@ -4872,17 +4879,19 @@ mdb_leaf_refresh_xcursor(MDB_cursor *mc, MDB_page *mp, indx_t idx)
 }
 
 static int	mdb_rebalance(MDB_cursor *mc);
+static int	mdb_rebalance_promoted(MDB_cursor *mc);
 static int	mdb_update_key(MDB_cursor *mc, MDB_val *key);
 
 static void	mdb_cursor_pop(MDB_cursor *mc);
 static int	mdb_cursor_push(MDB_cursor *mc, MDB_page *mp);
 static void	mdb_cursor_copy(const MDB_cursor *csrc, MDB_cursor *cdst);
 
-static int	_mdb_cursor_del(MDB_cursor *mc, unsigned int flags);
+static int	_mdb_cursor_del(MDB_cursor *mc, unsigned int flags, size_t replacement_size);
 static int	_mdb_cursor_put(MDB_cursor *mc, MDB_val *key, MDB_val *data, unsigned int flags);
 
 static int	mdb_cursor_del0(MDB_cursor *mc);
-static int	mdb_del0(MDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data, unsigned flags);
+static int	mdb_del0(MDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data,
+				unsigned flags, size_t replacement_size);
 static int	mdb_cursor_sibling(MDB_cursor *mc, int move_right);
 static int	mdb_cursor_next(MDB_cursor *mc, MDB_val *key, MDB_val *data, MDB_cursor_op op);
 static int	mdb_cursor_prev(MDB_cursor *mc, MDB_val *key, MDB_val *data, MDB_cursor_op op);
@@ -7447,7 +7456,7 @@ mdb_freelist_save(MDB_txn *txn)
 			pglast = head_id = *(txnid_t *)key.mv_data;
 			total_room = head_room = 0;
 			mdb_tassert(txn, pglast <= env->me_pglast);
-			rc = _mdb_cursor_del(&mc, 0);
+			rc = _mdb_cursor_del(&mc, 0, 0);
 			if (rc)
 				return rc;
 		}
@@ -13511,6 +13520,16 @@ bad_sub:
 				mdb_adjust_counted_parents(mc, leaf_page, split_performed, value_delta);
 			}
 		}
+		/* Replacing an inline LEAF2 list with a child DB descriptor
+		 * can leave its outer leaf almost empty. Rebalance only after
+		 * the last item of a bulk put and all count adjustments.
+		 */
+		if (sub_root && !insert_key && (mc->mc_db->md_flags & MDB_DUPFIXED) &&
+			mc->mc_top && PAGEFILL(env, mc->mc_pg[mc->mc_top]) < FILL_THRESHOLD) {
+			rc = mdb_rebalance_promoted(mc);
+			if (rc)
+				mdb_txn_mark_error(mc->mc_txn, rc);
+		}
 		return rc;
 	}
 	mdb_txn_mark_error(mc->mc_txn, rc);
@@ -13794,7 +13813,7 @@ mdb_prefix_promote_inline_for_delete(MDB_cursor *mc)
 }
 
 static int
-_mdb_cursor_del(MDB_cursor *mc, unsigned int flags)
+_mdb_cursor_del(MDB_cursor *mc, unsigned int flags, size_t replacement_size)
 {
 	MDB_node	*leaf;
 	MDB_page	*mp;
@@ -13840,7 +13859,7 @@ _mdb_cursor_del(MDB_cursor *mc, unsigned int flags)
 				mc->mc_xcursor->mx_cursor.mc_pg[0] = NODEDATA(leaf);
 				mc->mc_xcursor->mx_inline_bytes = NODEDSZ(leaf);
 			}
-			rc = _mdb_cursor_del(&mc->mc_xcursor->mx_cursor, MDB_NOSPILL);
+			rc = _mdb_cursor_del(&mc->mc_xcursor->mx_cursor, MDB_NOSPILL, 0);
 			if (rc == MDB_PAGE_FULL &&
 			    !(mc->mc_txn->mt_flags & MDB_TXN_ERROR) &&
 			    (mc->mc_db->md_flags & MDB_PREFIX_COMPRESSION) &&
@@ -13855,7 +13874,7 @@ _mdb_cursor_del(MDB_cursor *mc, unsigned int flags)
 				leaf = NODEPTR(mc->mc_pg[mc->mc_top],
 				    mc->mc_ki[mc->mc_top]);
 				rc = _mdb_cursor_del(&mc->mc_xcursor->mx_cursor,
-				    MDB_NOSPILL);
+				    MDB_NOSPILL, 0);
 			}
 			if (rc)
 				return rc;
@@ -13872,7 +13891,8 @@ _mdb_cursor_del(MDB_cursor *mc, unsigned int flags)
 					MDB_cursor *m2;
 					/* shrink fake page */
 					if (!(mc->mc_db->md_flags & MDB_PREFIX_COMPRESSION))
-						mdb_node_shrink(mp, mc->mc_ki[mc->mc_top]);
+						mdb_node_shrink(mp, mc->mc_ki[mc->mc_top],
+						    replacement_size);
 					leaf = NODEPTR(mp, mc->mc_ki[mc->mc_top]);
 					mc->mc_xcursor->mx_cursor.mc_pg[0] = NODEDATA(leaf);
 					/* fix other sub-DB cursors pointed at fake pages on this page */
@@ -13940,7 +13960,7 @@ mdb_cursor_del(MDB_cursor *mc, unsigned int flags)
 {
 	MDB_TRACE(("%p, %u",
 		mc, flags));
-	return _mdb_cursor_del(mc, flags);
+	return _mdb_cursor_del(mc, flags, 0);
 }
 
 /** Allocate and initialize new pages for a database.
@@ -14309,7 +14329,12 @@ mdb_node_add(MDB_cursor *mc, indx_t indx,
 		goto full;
 
 	if (prefix_enabled && !need_reencode && IS_LEAF(mp) && !IS_LEAF2(mp)) {
-		int prc = mdb_prefix_stride_prepare(mc, mp, &stride_entry);
+		/* A non-trunk insert cannot shorten the longest key. For
+		 * larger leaves, update a current vector or just raise MP_PAD
+		 * below instead of decoding the whole page on a cache miss.
+		 */
+		int cached_only = indx && MP_PAD(mp) && NUMKEYS(mp) >= 16;
+		int prc = mdb_prefix_stride_prepare(mc, mp, cached_only, &stride_entry);
 		if (prc != MDB_SUCCESS)
 			return prc;
 	}
@@ -14448,7 +14473,7 @@ mdb_node_del(MDB_cursor *mc, int ksize)
 	}
 
 	if (prefix_enabled && IS_LEAF(mp) && !IS_LEAF2(mp)) {
-		if (mdb_prefix_stride_prepare(mc, mp, &stride_entry) != MDB_SUCCESS)
+		if (mdb_prefix_stride_prepare(mc, mp, 0, &stride_entry) != MDB_SUCCESS)
 			stride_entry = NULL;
 	}
 
@@ -14494,9 +14519,10 @@ mdb_node_del(MDB_cursor *mc, int ksize)
 /** Compact the main page after deleting a node on a subpage.
  * @param[in] mp The main page to operate on.
  * @param[in] indx The index of the subpage on the main page.
+ * @param[in] replacement_size Expected duplicate key length, or zero.
  */
 static void
-mdb_node_shrink(MDB_page *mp, indx_t indx)
+mdb_node_shrink(MDB_page *mp, indx_t indx, size_t replacement_size)
 {
 	MDB_node *node;
 	MDB_page *sp, *xp;
@@ -14507,9 +14533,18 @@ mdb_node_shrink(MDB_page *mp, indx_t indx)
 	node = NODEPTR(mp, indx);
 	sp = (MDB_page *)NODEDATA(node);
 	delta = SIZELEFT(sp);
-	if (delta >= NODEDSZ(node)) {
+	if (!delta || delta >= NODEDSZ(node)) {
 		/* nothing to trim or subpage already minimal */
 		return;
+	}
+	if (replacement_size && !IS_LEAF2(sp)) {
+		/* An uncompressed duplicate is a key with an empty value.
+		 * Match mdb_leaf_size, including the slot and even padding.
+		 */
+		size_t keep = NODESIZE + EVEN(replacement_size) + sizeof(indx_t);
+		if (keep >= delta)
+			return;
+		delta -= keep;
 	}
 	nsize = NODEDSZ(node) - delta;
 	if (nsize < PAGEHDRSZ) {
@@ -14530,7 +14565,7 @@ mdb_node_shrink(MDB_page *mp, indx_t indx)
 			MP_PTRS(xp)[i] = MP_PTRS(sp)[i] - delta;
 		len = PAGEHDRSZ;
 	}
-	MP_UPPER(sp) = MP_LOWER(sp);
+	MP_UPPER(sp) -= delta;
 	MP_SETPGNO(sp, MP_PGNO(mp));
 	SETDSZ(node, nsize);
 
@@ -16656,6 +16691,20 @@ mdb_rebalance_record(MDB_cursor *mc, unsigned int path)
 #define mdb_rebalance_record(mc, path) ((void)0)
 #endif
 
+/* Borrow and merge can reposition their input cursor. Work on a copy so
+ * normal cursor fixups keep the writer on its newly inserted duplicate.
+ */
+static int
+mdb_rebalance_promoted(MDB_cursor *mc)
+{
+	MDB_cursor work = {0};
+	int rc;
+
+	mdb_cursor_copy(mc, &work);
+	WITH_CURSOR_TRACKING(work, rc = mdb_rebalance(&work));
+	return rc;
+}
+
 /** Rebalance the tree after a delete operation.
  * @param[in] mc Cursor pointing to the page where rebalancing
  * should begin.
@@ -17149,6 +17198,13 @@ int
 mdb_del(MDB_txn *txn, MDB_dbi dbi,
 	MDB_val *key, MDB_val *data)
 {
+	return mdb_del_with_hint(txn, dbi, key, data, 0);
+}
+
+int
+mdb_del_with_hint(MDB_txn *txn, MDB_dbi dbi, MDB_val *key,
+	MDB_val *data, size_t replacement_size)
+{
 	DKBUF;
 	DDBUF;
 	if (!key || !TXN_DBI_EXIST(txn, dbi, DB_USRVALID))
@@ -17165,12 +17221,14 @@ mdb_del(MDB_txn *txn, MDB_dbi dbi,
 	MDB_TRACE(("%p, %u, %"Z"u[%s], %"Z"u%s",
 		txn, dbi, key ? key->mv_size:0, DKEY(key), data ? data->mv_size:0,
 		data ? mdb_dval(txn, dbi, data, dbuf):""));
-	return mdb_del0(txn, dbi, key, data, 0);
+	if (replacement_size > ENV_MAXKEY(txn->mt_env))
+		replacement_size = 0;
+	return mdb_del0(txn, dbi, key, data, 0, replacement_size);
 }
 
 static int
-mdb_del0(MDB_txn *txn, MDB_dbi dbi,
-	MDB_val *key, MDB_val *data, unsigned flags)
+mdb_del0(MDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data,
+	unsigned flags, size_t replacement_size)
 {
 	MDB_cursor mc = (MDB_cursor){0};
 	MDB_xcursor mx = (MDB_xcursor){0};
@@ -17204,7 +17262,7 @@ mdb_del0(MDB_txn *txn, MDB_dbi dbi,
 		 */
 		mc.mc_next = txn->mt_cursors[dbi];
 		txn->mt_cursors[dbi] = &mc;
-		rc = _mdb_cursor_del(&mc, flags);
+		rc = _mdb_cursor_del(&mc, flags, replacement_size);
 		txn->mt_cursors[dbi] = mc.mc_next;
 	}
 	mdb_cursor_cache_clear(&mc);
@@ -19793,7 +19851,7 @@ plain2:
 
 	/* Can't delete the main DB */
 	if (del && dbi >= CORE_DBS) {
-		rc = mdb_del0(txn, MAIN_DBI, &mc->mc_dbx->md_name, NULL, F_SUBDATA);
+		rc = mdb_del0(txn, MAIN_DBI, &mc->mc_dbx->md_name, NULL, F_SUBDATA, 0);
 		if (!rc) {
 			txn->mt_dbflags[dbi] = DB_STALE;
 			mdb_dbi_close(txn->mt_env, dbi);

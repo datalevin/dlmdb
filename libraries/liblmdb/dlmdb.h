@@ -1601,6 +1601,19 @@ int  mdb_put(MDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data,
 	 */
 int  mdb_del(MDB_txn *txn, MDB_dbi dbi, MDB_val *key, MDB_val *data);
 
+#define MDB_HAS_DEL_WITH_HINT 1
+	/** @brief Delete as with #mdb_del, anticipating a put at the same key.
+	 *
+	 * @param[in] replacement_size Encoded byte length of a subsequent
+	 * duplicate value. DLMDB may leave up to one such entry's worth of
+	 * free space in a surviving inline duplicate list. Zero, oversized
+	 * hints and unsupported layouts have the same effect as #mdb_del.
+	 * This does not reserve capacity or change the result of either call.
+	 * The caller still issues the put separately.
+	 */
+int  mdb_del_with_hint(MDB_txn *txn, MDB_dbi dbi, MDB_val *key,
+	MDB_val *data, size_t replacement_size);
+
 	/** @brief Create a cursor handle.
 	 *
 	 * A cursor is associated with a specific transaction and database.

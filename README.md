@@ -297,6 +297,27 @@ alternating build order. Median paired time fell 0.76% with Clang and rose
 0.95% with GCC 16.2. These exact `mdb_get` lookups compared encoded keys
 directly and never called the new copy routine.
 
+## Replacing a sorted duplicate
+
+When a transaction will delete a duplicate and then put a value at the
+same key, it can tell DLMDB the byte length of the next value. This avoids
+compacting an inline duplicate list only to expand it again.
+
+```c
+int rc = mdb_del_with_hint(txn, dbi, &key, &old_value, new_value.mv_size);
+if (rc == MDB_SUCCESS)
+    rc = mdb_put(txn, dbi, &key, &new_value, 0);
+```
+
+Use caller-owned input buffers that survive the delete. Check both results
+and abort the transaction on failure if the replacement must be atomic.
+The hint applies only to this deletion. It never grows a page or guarantees
+the next put will fit. For a surviving inline list of variable-width,
+uncompressed duplicates, DLMDB keeps at most one new entry's worth of free
+space. Other layouts, a zero hint and an oversized hint use ordinary delete
+behavior. Code that supports older headers can check `MDB_HAS_DEL_WITH_HINT`
+and use `mdb_del` when it is absent.
+
 ## Sorted key batches
 
 `mdb_key_batch_create` takes a read-only cursor and an array of `MDB_val`

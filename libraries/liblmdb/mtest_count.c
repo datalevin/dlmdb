@@ -857,6 +857,9 @@ test_concurrent_readers(void)
 
     CHECK(mdb_env_create(&env), "concurrent env create");
     CHECK(mdb_env_set_maxdbs(env, 4), "concurrent env maxdbs");
+    /* A reader can pin its snapshot across all 256 commits. The default
+     * 1 MiB map can fill before that reader gets scheduled again. */
+    CHECK(mdb_env_set_mapsize(env, 64UL << 20), "concurrent env mapsize");
     /* The reader and writer threads rely on LMDB's reader table and writer
      * mutex. MDB_NOLOCK is only valid when the caller supplies equivalent
      * coordination, which this test deliberately does not. */
@@ -4731,7 +4734,7 @@ encode_dupsort_stat_value(uint32_t value, unsigned char *out, size_t size)
 static void
 run_dupsort_stat_case(MDB_env *env, const char *name, unsigned int flags)
 {
-	const uint32_t value_count = 4096;
+	uint32_t value_count = 4096;
 	const uint32_t values_left = 32;
 	const size_t value_size = (flags & MDB_DUPFIXED) ? 8 : 24;
 	MDB_val key = {strlen("only-key"), "only-key"};
@@ -4742,6 +4745,11 @@ run_dupsort_stat_case(MDB_env *env, const char *name, unsigned int flags)
 	CHECK(mdb_txn_begin(env, NULL, 0, &txn), "dupsort stat begin");
 	CHECK(mdb_dbi_open(txn, name, MDB_CREATE | MDB_DUPSORT | flags, &dbi),
 	    "dupsort stat open");
+	/* Force a physical branch even with four inline child pointers. */
+	if (flags & MDB_DUPFIXED) {
+		CHECK(mdb_stat(txn, dbi, &grown), "dupsort stat page size");
+		value_count = 4 * grown.ms_psize / value_size + 1;
+	}
 	for (uint32_t i = 0; i < value_count; ++i) {
 		unsigned char value_buf[24];
 		MDB_val data = {value_size, value_buf};

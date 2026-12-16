@@ -709,7 +709,8 @@ static txnid_t mdb_debug_start;
 #define MDB_MAGIC	 0xBEEFC0DE
 
 	/**	The version number for a database's datafile format. */
-#define MDB_DATA_VERSION	 ((MDB_DEVEL) ? 999 : 2)
+#define MDB_DATA_VERSION_LEGACY	 ((MDB_DEVEL) ? 999 : 2)
+#define MDB_DATA_VERSION	 ((MDB_DEVEL) ? 1000 : 3)
 	/**	The version number for a database's lockfile format. */
 #define MDB_LOCK_VERSION	 ((MDB_DEVEL) ? 999 : 2)
 	/** Number of bits representing #MDB_LOCK_VERSION in #MDB_LOCK_FORMAT.
@@ -1052,9 +1053,9 @@ enum {
  * #P_OVERFLOW records occupy one or more contiguous pages where only the
  * first has a page header. They hold the real data of #F_BIGDATA nodes.
  *
- * #P_SUBP sub-pages are small leaf "pages" with duplicate data.
- * A node with flag #F_DUPDATA but not #F_SUBDATA contains a sub-page.
- * (Duplicate data can also go in sub-databases, which use normal pages.)
+ * #P_SUBP pages live inside a duplicate node. With #F_DUPDATA alone,
+ * the node contains a leaf. With #F_DUPDATA and #F_SUBDATA, it contains
+ * an #MDB_db optionally followed by a small #P_DUPROOT branch.
  *
  * #P_META pages contain #MDB_meta, the start point of an LMDB snapshot.
  *
@@ -1538,6 +1539,46 @@ typedef struct MDB_db {
 	pgno_t		md_root;		/**< the root page of this tree */
 } MDB_db;
 
+/* Small DUPFIXED trees keep a branch immediately after the descriptor.
+ * The first slot has no key. Reserve counts and all separators so growing
+ * to four children never needs a split of the outer leaf. Only allocated
+ * pages contribute to md_branch_pages.
+ *
+ * A separate root moves inline only below DUPROOT_INLINE_MAX children,
+ * while an inline root is expanded only beyond DUPROOT_MAX. The gap keeps
+ * a tree hovering at four or five leaves from allocating and freeing a
+ * root page on alternate updates. */
+#define P_DUPROOT	(P_INVALID - 1)
+#define DUPROOT_MAX	4
+#define DUPROOT_INLINE_MAX	(DUPROOT_MAX - 1)
+#define DUPROOT_KEYMAX	8
+#define DUPROOT_SIZE	(PAGEHDRSZ + DUPROOT_MAX * \
+	(NODESIZE + sizeof(indx_t) + sizeof(uint64_t)) + \
+	(DUPROOT_MAX - 1) * DUPROOT_KEYMAX)
+
+/* True when the node has room reserved for an inline root. */
+static int
+mdb_duproot_sized(MDB_node *node)
+{
+	return F_ISSET(node->mn_flags, F_DUPDATA|F_SUBDATA) &&
+	    NODEDSZ(node) == sizeof(MDB_db) + DUPROOT_SIZE;
+}
+
+/* The inline root, only when the stored descriptor also names it. */
+static MDB_page *
+mdb_duproot(MDB_node *node)
+{
+	pgno_t root;
+
+	if (!mdb_duproot_sized(node))
+		return NULL;
+	memcpy(&root, (char *)NODEDATA(node) + offsetof(MDB_db, md_root),
+	    sizeof(root));
+	if (root != P_DUPROOT)
+		return NULL;
+	return (MDB_page *)((char *)NODEDATA(node) + sizeof(MDB_db));
+}
+
 #define MDB_VALID	0x8000		/**< DB handle is valid, for me_dbflags */
 #define PERSISTENT_FLAGS	(0xffff & ~(MDB_VALID))
 	/** #mdb_dbi_open() flags */
@@ -1562,7 +1603,7 @@ typedef struct MDB_meta {
 		/** Stamp identifying this as an LMDB file. It must be set
 		 *	to #MDB_MAGIC. */
 	uint32_t	mm_magic;
-		/** Version number of this file. Must be set to #MDB_DATA_VERSION. */
+		/** Data version shared by both meta pages, fixed at creation. */
 	uint32_t	mm_version;
 #ifdef MDB_VL32
 	union {		/* always zero since we don't support fixed mapping in MDB_VL32 */
@@ -1810,7 +1851,6 @@ mdb_txn_mark_error(MDB_txn *txn, int err)
 	 *	cursors include an xcursor to the current data item. Write txns
 	 *	track their cursors and keep them up to date when data moves.
 	 *	Exception: An xcursor's pointer to a #P_SUBP page can be stale.
-	 *	(A node with #F_DUPDATA but no #F_SUBDATA contains a subpage).
 	 */
 struct MDB_cursor {
 	/** Next cursor on this DB in this txn */
@@ -2179,6 +2219,8 @@ mdb_leaf_cmp_memn_encoded(MDB_page *mp, MDB_node *node,
 	xr_node = NODEPTR(xr_pg, (mc)->mc_ki[top]); \
 	if ((xr_node->mn_flags & (F_DUPDATA|F_SUBDATA)) == F_DUPDATA) \
 		(mc)->mc_xcursor->mx_cursor.mc_pg[0] = NODEDATA(xr_node); \
+	else if (mdb_duproot(xr_node)) \
+		(mc)->mc_xcursor->mx_cursor.mc_pg[0] = mdb_duproot(xr_node); \
 } while (0)
 
 static int
@@ -5546,6 +5588,7 @@ mdb_page_list(MDB_page *mp)
 	DKBUF;
 
 	switch (MP_FLAGS(mp) & (P_BRANCH|P_LEAF|P_LEAF2|P_META|P_OVERFLOW|P_SUBP)) {
+	case P_BRANCH|P_SUBP:       type = "Duplicate root";		break;
 	case P_BRANCH:              type = "Branch page";		break;
 	case P_LEAF:                type = "Leaf page";			break;
 	case P_LEAF|P_SUBP:         type = "Sub-page";			break;
@@ -5800,7 +5843,8 @@ mdb_cursor_unref(MDB_cursor *mc)
 {
 	int i;
 	if (mc->mc_txn->mt_rpages[0].mid) {
-		if (!mc->mc_snum || !mc->mc_pg[0] || IS_SUBP(mc->mc_pg[0]))
+		if (!mc->mc_snum || !mc->mc_pg[0] ||
+		    (IS_SUBP(mc->mc_pg[0]) && IS_LEAF(mc->mc_pg[0])))
 			return;
 		for (i=0; i<mc->mc_snum; i++)
 			mdb_page_unref(mc->mc_txn, mc->mc_pg[i]);
@@ -5810,7 +5854,8 @@ mdb_cursor_unref(MDB_cursor *mc)
 		}
 	}
 	mc->mc_snum = mc->mc_top = 0;
-	mc->mc_pg[0] = NULL;
+	if (!(mc->mc_flags & C_SUB) || mc->mc_db->md_root != P_DUPROOT)
+		mc->mc_pg[0] = NULL;
 	mc->mc_key_pgno = P_INVALID;
 	mc->mc_key_last = (indx_t)~0;
 	mdb_cursor_seq_invalidate(mc);
@@ -6686,6 +6731,8 @@ done:
 				m3->mc_pg[mc->mc_top] = np;
 		}
 	} else {
+		if (IS_LEAF(np))
+			XCURSOR_REFRESH(mc, mc->mc_top, np);
 		for (; m2; m2=m2->mc_next) {
 			if (m2->mc_snum < mc->mc_snum) continue;
 			if (m2 == mc) continue;
@@ -7396,12 +7443,13 @@ mdb_freelist_save(MDB_txn *txn)
 		/* Put loose page numbers in mt_free_pgs, since
 		 * we may be unable to return them to me_pghead.
 		 */
-		MDB_page *mp = txn->mt_loose_pgs;
+		MDB_page *mp = txn->mt_loose_pgs, *next;
 		MDB_ID2 *dl = txn->mt_u.dirty_list;
 		unsigned x;
 		if ((rc = mdb_midl_need(&txn->mt_free_pgs, txn->mt_loose_count)) != 0)
 			return rc;
-		for (; mp; mp = NEXT_LOOSE_PAGE(mp)) {
+		for (; mp; mp = next) {
+			next = NEXT_LOOSE_PAGE(mp);
 			mdb_midl_xappend(txn->mt_free_pgs, mp->mp_pgno);
 			/* must also remove from dirty list */
 			if (txn->mt_flags & MDB_TXN_WRITEMAP) {
@@ -7419,17 +7467,15 @@ mdb_freelist_save(MDB_txn *txn)
 		{
 			/* squash freed slots out of the dirty list */
 			unsigned y;
-			for (y=1; dl[y].mptr && y <= dl[0].mid; y++);
+			for (y=1; y <= dl[0].mid && dl[y].mptr; y++);
 			if (y <= dl[0].mid) {
 				for(x=y, y++;;) {
-					while (!dl[y].mptr && y <= dl[0].mid) y++;
+					while (y <= dl[0].mid && !dl[y].mptr) y++;
 					if (y > dl[0].mid) break;
 					dl[x++] = dl[y++];
 				}
+				txn->mt_dirty_room += dl[0].mid - (x-1);
 				dl[0].mid = x-1;
-			} else {
-				/* all slots freed */
-				dl[0].mid = 0;
 			}
 		}
 		txn->mt_loose_pgs = NULL;
@@ -8183,7 +8229,11 @@ mdb_env_read_header(MDB_env *env, int prev, MDB_meta *meta)
 			return MDB_INVALID;
 		}
 
-		if (m->mm_version != MDB_DATA_VERSION) {
+		/* The two meta pages must agree. Never upgrade a live store
+		 * underneath another process using the legacy layout. */
+		if ((m->mm_version != MDB_DATA_VERSION &&
+		     m->mm_version != MDB_DATA_VERSION_LEGACY) ||
+		    (off && m->mm_version != meta->mm_version)) {
 			DPRINTF(("database is version %u, expected version %u",
 				m->mm_version, MDB_DATA_VERSION));
 			return MDB_VERSION_MISMATCH;
@@ -10985,7 +11035,9 @@ mdb_page_search(MDB_cursor *mc, MDB_val *key, int flags)
 	}
 
 	mdb_cassert(mc, root > 1);
-	if (!mc->mc_pg[0] || mc->mc_pg[0]->mp_pgno != root) {
+	if (!mc->mc_pg[0] || MP_PGNO(mc->mc_pg[0]) != root) {
+		if (root == P_DUPROOT)
+			return MDB_CORRUPTED;
 #ifdef MDB_VL32
 		if (mc->mc_pg[0])
 			MDB_PAGE_UNREF(mc->mc_txn, mc->mc_pg[0]);
@@ -11713,7 +11765,8 @@ mdb_cursor_set(MDB_cursor *mc, MDB_val *key, MDB_val *data,
 		}
 		rc = mdb_page_search_reuse(mc, key, rc);
 	} else {
-		mc->mc_pg[0] = 0;
+		if (mc->mc_db->md_root != P_DUPROOT)
+			mc->mc_pg[0] = 0;
 		rc = mdb_page_search(mc, key, 0);
 	}
 	if (rc != MDB_SUCCESS)
@@ -12172,6 +12225,132 @@ mdb_subdb_adjust(MDB_cursor *mc, const void *old_data, const MDB_db *new)
 	else
 		mc->mc_db->md_leaf_pages -=
 		    old->md_leaf_pages - new->md_leaf_pages;
+}
+
+/* Shift the start of a node and all lower nodes, preserving keys and
+ * prefix encodings. A positive delta opens a gap at tail. */
+static void
+mdb_node_shift(MDB_page *mp, indx_t idx, char *tail, int delta)
+{
+	indx_t pos = MP_PTRS(mp)[idx];
+	char *base = (char *)mp + PAGEBASE + MP_UPPER(mp);
+	unsigned i, n = NUMKEYS(mp);
+
+	memmove(base - delta, base, tail - base);
+	for (i = 0; i < n; ++i)
+		if (MP_PTRS(mp)[i] <= pos)
+			MP_PTRS(mp)[i] -= delta;
+	MP_UPPER(mp) -= delta;
+}
+
+static MDB_node *
+mdb_duproot_resize(MDB_cursor *mc, MDB_node *leaf, int delta)
+{
+	MDB_page *mp = mc->mc_pg[mc->mc_top];
+	indx_t idx = mc->mc_ki[mc->mc_top];
+
+	mdb_node_shift(mp, idx, (char *)NODEDATA(leaf) + sizeof(MDB_db), delta);
+	leaf = NODEPTR(mp, idx);
+	SETDSZ(leaf, sizeof(MDB_db) + (delta > 0 ? DUPROOT_SIZE : 0));
+	return leaf;
+}
+
+/* Move the two occupied ends of a branch and rebase its node offsets. */
+static void
+mdb_duproot_copy(MDB_page *dst, int size, MDB_page *src, int oldsize)
+{
+	int delta = size - oldsize, upper = PAGEBASE + MP_UPPER(src);
+	unsigned i, n = NUMKEYS(src);
+
+	memcpy(dst, src, PAGEBASE + MP_LOWER(src));
+	memcpy((char *)dst + (upper + delta), (char *)src + upper, oldsize - upper);
+	MP_UPPER(dst) += delta;
+	for (i = 0; i < n; ++i)
+		MP_PTRS(dst)[i] += delta;
+}
+
+/* A dirty two-level duplicate tree can give back its root page without
+ * dirtying another outer leaf. Leave a full owner or a large tree alone. */
+static int
+mdb_subdb_store(MDB_cursor *mc, MDB_node *leaf)
+{
+	MDB_cursor *sub = &mc->mc_xcursor->mx_cursor, *other;
+	MDB_db *db = sub->mc_db;
+	MDB_env *env = mc->mc_txn->mt_env;
+	MDB_page *mp = mc->mc_pg[mc->mc_top], *root = sub->mc_pg[0];
+	int moved = 0;
+
+	if (db->md_root != P_DUPROOT && mdb_duproot_sized(leaf)) {
+		leaf = mdb_duproot_resize(mc, leaf, -(int)DUPROOT_SIZE);
+		moved = 1;
+	} else if (db->md_depth == 2 && db->md_branch_pages == 1 &&
+	    (db->md_flags & MDB_DUPFIXED) && db->md_pad <= DUPROOT_KEYMAX &&
+	    root && IS_BRANCH(root) && MP_PGNO(root) == db->md_root &&
+	    (MP_FLAGS(root) & P_DIRTY) && NUMKEYS(root) >= 2 &&
+	    NUMKEYS(root) <= DUPROOT_INLINE_MAX &&
+	    NODEKSZ(NODEPTR(root, 0)) == 0 &&
+	    env->me_psize - SIZELEFT(root) <= DUPROOT_SIZE &&
+	    SIZELEFT(mp) >= DUPROOT_SIZE &&
+	    env->me_metas[0]->mm_version == MDB_DATA_VERSION &&
+	    NODESIZE + EVEN(NODEKSZ(leaf)) + sizeof(MDB_db) + DUPROOT_SIZE <=
+	    env->me_nodemax) {
+		MDB_page *mini;
+		int rc;
+
+		leaf = mdb_duproot_resize(mc, leaf, DUPROOT_SIZE);
+		/* The descriptor still names the old root until stored below. */
+		mini = (MDB_page *)((char *)NODEDATA(leaf) + sizeof(MDB_db));
+		memset(mini, 0, DUPROOT_SIZE);
+		mdb_duproot_copy(mini, DUPROOT_SIZE, root, env->me_psize);
+		MP_FLAGS(mini) = P_BRANCH | P_SUBP | P_DIRTY |
+		    (MP_FLAGS(root) & P_COUNTED);
+		MP_SETPGNO(mini, P_DUPROOT);
+		rc = mdb_page_loose(sub, root);
+		if (rc)
+			return rc;
+		db->md_root = P_DUPROOT;
+		db->md_branch_pages--;
+		sub->mc_pg[0] = mini;
+		moved = 1;
+	}
+	mdb_subdb_adjust(mc, NODEDATA(leaf), db);
+	memcpy(NODEDATA(leaf), db, sizeof(*db));
+	if (moved) {
+		for (other = mc->mc_txn->mt_cursors[mc->mc_dbi]; other;
+		    other = other->mc_next) {
+			if (other != mc && other->mc_snum >= mc->mc_snum &&
+			    other->mc_pg[mc->mc_top] == mp)
+				XCURSOR_REFRESH(other, mc->mc_top, mp);
+		}
+	}
+	return MDB_SUCCESS;
+}
+
+/* Make space before inserting a fifth child. The outer descriptor is
+ * shortened once the child operation has finished. */
+static int
+mdb_duproot_expand(MDB_cursor *mc)
+{
+	MDB_page *root, *mini = mc->mc_pg[0];
+	MDB_cursor *other;
+	pgno_t pgno;
+	int rc = mdb_page_new(mc, P_BRANCH, 1, &root);
+
+	if (rc)
+		return rc;
+	pgno = MP_PGNO(root);
+	mdb_duproot_copy(root, mc->mc_txn->mt_env->me_psize, mini, DUPROOT_SIZE);
+	MP_FLAGS(root) &= ~P_SUBP;
+	MP_SETPGNO(root, pgno);
+	mc->mc_db->md_root = pgno;
+	mc->mc_pg[0] = root;
+	for (other = mc->mc_txn->mt_cursors[mc->mc_dbi]; other;
+	    other = other->mc_next) {
+		MDB_cursor *sub = &other->mc_xcursor->mx_cursor;
+		if (sub->mc_snum && sub->mc_pg[0] == mini)
+			sub->mc_pg[0] = root;
+	}
+	return MDB_SUCCESS;
 }
 
 static int
@@ -13460,11 +13639,8 @@ put_sub:
 			    (!(flags & MDB_MULTIPLE) ||
 			     (mcount == 0 && data[1].mv_size == 0)))
 				return rc;
-			if (flags & F_SUBDATA) {
-				void *db = NODEDATA(leaf);
-				mdb_subdb_adjust(mc, db, &mc->mc_xcursor->mx_db);
-				memcpy(db, &mc->mc_xcursor->mx_db, sizeof(MDB_db));
-			}
+			if (!rc && (flags & F_SUBDATA))
+				rc = mdb_subdb_store(mc, leaf);
 			insert_data = mc->mc_xcursor->mx_db.md_entries - ecount;
 			if (rc == MDB_SUCCESS)
 				mdb_xcursor_sync_db(mc, mx);
@@ -13883,10 +14059,9 @@ _mdb_cursor_del(MDB_cursor *mc, unsigned int flags, size_t replacement_size)
 			/* If sub-DB still has entries, we're done */
 			if (mc->mc_xcursor->mx_db.md_entries) {
 				if (leaf->mn_flags & F_SUBDATA) {
-					/* update subDB info */
-					void *db = NODEDATA(leaf);
-					mdb_subdb_adjust(mc, db, &mc->mc_xcursor->mx_db);
-					memcpy(db, &mc->mc_xcursor->mx_db, sizeof(MDB_db));
+					rc = mdb_subdb_store(mc, leaf);
+					if (rc)
+						goto fail;
 				} else {
 					MDB_cursor *m2;
 					/* shrink fake page */
@@ -13924,6 +14099,8 @@ _mdb_cursor_del(MDB_cursor *mc, unsigned int flags, size_t replacement_size)
 		}
 
 		if (leaf->mn_flags & F_SUBDATA) {
+			MDB_db empty = {0};
+			mdb_subdb_adjust(mc, NODEDATA(leaf), &empty);
 			/* add all the child DB's pages to the free list */
 			rc = mdb_drop0(&mc->mc_xcursor->mx_cursor, 0);
 			if (rc)
@@ -14526,8 +14703,7 @@ mdb_node_shrink(MDB_page *mp, indx_t indx, size_t replacement_size)
 {
 	MDB_node *node;
 	MDB_page *sp, *xp;
-	char *base;
-	indx_t delta, nsize, len, ptr;
+	indx_t delta, nsize, len;
 	int i;
 
 	node = NODEPTR(mp, indx);
@@ -14569,16 +14745,7 @@ mdb_node_shrink(MDB_page *mp, indx_t indx, size_t replacement_size)
 	MP_SETPGNO(sp, MP_PGNO(mp));
 	SETDSZ(node, nsize);
 
-	/* Shift <lower nodes...initial part of subpage> upward */
-	base = (char *)mp + mp->mp_upper + PAGEBASE;
-	memmove(base + delta, base, (char *)sp + len - base);
-
-	ptr = mp->mp_ptrs[indx];
-	for (i = NUMKEYS(mp); --i >= 0; ) {
-		if (mp->mp_ptrs[i] <= ptr)
-			mp->mp_ptrs[i] += delta;
-	}
-	mp->mp_upper += delta;
+	mdb_node_shift(mp, indx, (char *)sp + len, -(int)delta);
 }
 
 /** Initial setup of a sorted-dups cursor.
@@ -14652,8 +14819,8 @@ mdb_xcursor_init1(MDB_cursor *mc, MDB_node *node)
 	mx->mx_cursor.mc_flags &= C_SUB|C_ORIG_RDONLY|C_WRITEMAP|C_LEAFCACHE;
 	if (node->mn_flags & F_SUBDATA) {
 		memcpy(&mx->mx_db, NODEDATA(node), sizeof(MDB_db));
-		mx->mx_cursor.mc_pg[0] = 0;
-		mx->mx_cursor.mc_snum = 0;
+		mx->mx_cursor.mc_pg[0] = mdb_duproot(node);
+		mx->mx_cursor.mc_snum = mx->mx_cursor.mc_pg[0] != NULL;
 		mx->mx_cursor.mc_top = 0;
 		mx->mx_inline_bytes = 0;
 		mx->mx_inline_required = 0;
@@ -14771,6 +14938,9 @@ mdb_xcursor_sync_db(MDB_cursor *mc, MDB_xcursor *src_mx)
 		dst_mx = m2->mc_xcursor;
 		if (!(dst_mx->mx_cursor.mc_flags & C_INITIALIZED))
 			continue;
+		if (src_mx->mx_db.md_root == P_DUPROOT ||
+		    dst_mx->mx_db.md_root == P_DUPROOT)
+			dst_mx->mx_cursor.mc_pg[0] = src_mx->mx_cursor.mc_pg[0];
 		dst_mx->mx_db = src_mx->mx_db;
 	}
 }
@@ -15520,6 +15690,7 @@ mdb_cursor_project_dup(MDB_cursor *mc, MDB_dup_projector *p,
 		dbx.md_cmp = mc->mc_dbx->md_dcmp;
 		sub.mc_txn = mc->mc_txn;
 		sub.mc_db = &db;
+		sub.mc_pg[0] = mdb_duproot(node);
 		sub.mc_dbx = &dbx;
 		sub.mc_dbflag = &dbflag;
 		sub.mc_dbi = mc->mc_dbi;
@@ -15809,7 +15980,7 @@ mdb_update_key(MDB_cursor *mc, MDB_val *key)
 	MDB_node		*node;
 	char			*base;
 	size_t			 len;
-	int				 delta, ksize, oksize;
+	int				 delta, ksize, oksize, rc;
 	indx_t			 ptr, i, numkeys, indx;
 	DKBUF;
 
@@ -15838,6 +16009,16 @@ mdb_update_key(MDB_cursor *mc, MDB_val *key)
 
 	/* Shift node contents if EVEN(key length) changed. */
 	if (delta) {
+		if (delta > 0 && SIZELEFT(mp) < delta && IS_SUBP(mp) &&
+		    IS_BRANCH(mp)) {
+			/* The reservation assumes fixed-width separators. Should one
+			 * grow anyway, give the root a page rather than splitting it. */
+			if ((rc = mdb_duproot_expand(mc)) != MDB_SUCCESS)
+				return rc;
+			mp = mc->mc_pg[mc->mc_top];
+			node = NODEPTR(mp, indx);
+			ptr = mp->mp_ptrs[indx];
+		}
 		if (delta > 0 && SIZELEFT(mp) < delta) {
 			pgno_t pgno;
 			/* not enough space left, do a delete and split */
@@ -16740,7 +16921,7 @@ mdb_rebalance(MDB_cursor *mc)
 
 	if (mc->mc_snum < 2) {
 		MDB_page *mp = mc->mc_pg[0];
-		if (IS_SUBP(mp)) {
+		if (IS_SUBP(mp) && IS_LEAF(mp)) {
 			DPUTS("Can't rebalance a subpage, ignoring");
 			return MDB_SUCCESS;
 		}
@@ -16777,15 +16958,17 @@ mdb_rebalance(MDB_cursor *mc)
 		} else if (IS_BRANCH(mp) && NUMKEYS(mp) == 1) {
 			int i;
 			DPUTS("collapsing root page!");
-			rc = mdb_midl_append(&mc->mc_txn->mt_free_pgs, mp->mp_pgno);
-			if (rc)
-				return rc;
+			if (!IS_SUBP(mp)) {
+				rc = mdb_midl_append(&mc->mc_txn->mt_free_pgs, MP_PGNO(mp));
+				if (rc)
+					return rc;
+				mc->mc_db->md_branch_pages--;
+			}
 			mc->mc_db->md_root = NODEPGNO(NODEPTR(mp, 0));
 			rc = mdb_page_get(mc, mc->mc_db->md_root, &mc->mc_pg[0], NULL);
 			if (rc)
 				return rc;
 			mc->mc_db->md_depth--;
-			mc->mc_db->md_branch_pages--;
 			mc->mc_ki[0] = mc->mc_ki[1];
 			for (i = 1; i<mc->mc_db->md_depth; i++) {
 				mc->mc_pg[i] = mc->mc_pg[i+1];
@@ -17162,16 +17345,12 @@ retry_delete:
 				}
 				if (m3->mc_xcursor && !(m3->mc_flags & C_EOF)) {
 					MDB_node *node = NODEPTR(m3->mc_pg[mc->mc_top], m3->mc_ki[mc->mc_top]);
-					/* If this node has dupdata, it may need to be reinited
-					 * because its data has moved.
-					 * If the xcursor was not initd it must be reinited.
-					 * Else if node points to a subDB, nothing is needed.
-					 * Else (xcursor was initd, not a subDB) needs mc_pg[0] reset.
-					 */
+					/* A moved duplicate node can contain either a leaf or
+					 * a branch. Refresh the pointer or position a new cursor. */
 					if (node->mn_flags & F_DUPDATA) {
 						if (m3->mc_xcursor->mx_cursor.mc_flags & C_INITIALIZED) {
-							if (!(node->mn_flags & F_SUBDATA))
-								m3->mc_xcursor->mx_cursor.mc_pg[0] = NODEDATA(node);
+							XCURSOR_REFRESH(m3, mc->mc_top,
+							    m3->mc_pg[mc->mc_top]);
 						} else {
 							mdb_xcursor_init1(m3, node);
 							rc = mdb_cursor_first(&m3->mc_xcursor->mx_cursor, NULL, NULL);
@@ -17308,6 +17487,14 @@ mdb_page_split(MDB_cursor *mc, MDB_val *newkey, MDB_val *newdata, pgno_t newpgno
 	int		 have_count_paths = 0;
 	DKBUF;
 
+	/* An inline root has no page number of its own, so it can neither
+	 * gain a fifth child nor be split as a root. Move it to a page first. */
+	if (mc->mc_db->md_root == P_DUPROOT &&
+	    (NUMKEYS(mc->mc_pg[0]) >= DUPROOT_MAX || mc->mc_top == 0)) {
+		rc = mdb_duproot_expand(mc);
+		if (rc)
+			return rc;
+	}
 	mp = mc->mc_pg[mc->mc_top];
 	if (mc->mc_txn)
 		mdb_prefix_stride_entry_invalidate(mc->mc_txn, mp->mp_pgno);
@@ -18184,7 +18371,24 @@ mdb_env_cwalk(mdb_copy *my, pgno_t *pg, int flags)
 
 						memcpy(&db, NODEDATA(ni), sizeof(db));
 						my->mc_toggle = toggle;
-						rc = mdb_env_cwalk(my, &db.md_root, ni->mn_flags & F_DUPDATA);
+						if (db.md_root == P_DUPROOT) {
+							MDB_page *root = mdb_duproot(ni);
+							unsigned j;
+							if (!root || !IS_BRANCH(root) ||
+							    NUMKEYS(root) > DUPROOT_MAX) {
+								rc = MDB_CORRUPTED;
+								goto done;
+							}
+							for (j = 0; j < NUMKEYS(root); ++j) {
+								MDB_node *slot = NODEPTR(root, j);
+								pgno_t child = NODEPGNO(slot);
+								rc = mdb_env_cwalk(my, &child, F_DUPDATA);
+								if (rc)
+									goto done;
+								SETPGNO(slot, child);
+							}
+						} else
+							rc = mdb_env_cwalk(my, &db.md_root, ni->mn_flags & F_DUPDATA);
 						if (rc)
 							goto done;
 						toggle = my->mc_toggle;
@@ -18341,6 +18545,7 @@ mdb_env_copy_prepare0(MDB_env *env, HANDLE fd, unsigned int flags, MDB_copy **ou
 	 * Neither execution path may reset/renew this reader. */
 	memcpy(copy->mc_meta, env->me_map, meta_size);
 	mdb_env_init_meta0(env, &copy->mc_empty_meta);
+	copy->mc_empty_meta.mm_version = env->me_metas[0]->mm_version;
 	copy->mc_empty_meta.mm_address =
 		((MDB_meta *)METADATA((MDB_page *)copy->mc_meta))->mm_address;
 	copy->mc_bytes = copy->mc_txn->mt_next_pgno * env->me_psize;
@@ -19412,7 +19617,7 @@ mdb_cursor_rank_search(MDB_cursor *mc, uint64_t rank, uint64_t *entry_offset)
 		return MDB_NOTFOUND;
 
 	root = mc->mc_pg[0];
-	/* Inline duplicate subpages already have their leaf page loaded. */
+	/* Inline duplicate leaves and branches already have their root loaded. */
 	if (!root || !IS_SUBP(root)) {
 		rc = mdb_page_search(mc, NULL, MDB_PS_ROOTONLY);
 		if (rc != MDB_SUCCESS)
@@ -19689,7 +19894,8 @@ mdb_drop0(MDB_cursor *mc, int subs)
 #ifdef MDB_VL32
 		/* bump refcount for mx's pages */
 		for (i=0; i<mc->mc_snum; i++)
-			mdb_page_get(&mx, mc->mc_pg[i]->mp_pgno, &mx.mc_pg[i], NULL);
+			if (!IS_SUBP(mc->mc_pg[i]))
+				mdb_page_get(&mx, MP_PGNO(mc->mc_pg[i]), &mx.mc_pg[i], NULL);
 #endif
 		while (mc->mc_snum > 0) {
 			MDB_page *mp = mc->mc_pg[mc->mc_top];
@@ -19752,7 +19958,8 @@ pop:
 			}
 		}
 		/* free it */
-		rc = mdb_midl_append(&txn->mt_free_pgs, mc->mc_db->md_root);
+		if (mc->mc_db->md_root != P_DUPROOT)
+			rc = mdb_midl_append(&txn->mt_free_pgs, mc->mc_db->md_root);
 done:
 		if (rc)
 			mdb_txn_mark_error(txn, rc);

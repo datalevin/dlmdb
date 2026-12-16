@@ -24,6 +24,29 @@ statistics facilitate query planning; prefix compression couples
 well with triple storage; and the dedicated optimization speeds up the most
 common index scan routines.
 
+## Storage format on v1.3
+
+**Existing format 2 environments remain readable and writable.** Opening,
+updating or compacting one preserves its layout. New environments use
+format 3 so older binaries reject them with `MDB_VERSION_MISMATCH`
+before encountering an inline branch. To enable this layout for existing
+data, rebuild in a fresh directory and preserve the database flags and
+comparators, including counting and prefix compression.
+
+Short duplicate lists still fit inside their owning leaf. For
+`MDB_DUPSORT | MDB_DUPFIXED` values up to eight bytes wide, a tree with
+two to four LEAF2 pages can also keep its branch root in that leaf.
+The root takes 112 bytes on 64-bit builds. Updating a child pointer or
+count then dirties the same page as the duplicate descriptor.
+`mdb_stat` counts only separately allocated branch pages.
+
+If space is tight or a fifth child is needed, the tree uses a separate
+root page. This accommodates large AVE lists, such as all entities sharing
+a Boolean value. A later update moves the root back inline once it is
+down to three children and space permits. The gap between the two limits
+keeps a tree hovering at four or five leaves from repeatedly allocating
+and freeing its root page. No application flag or cursor API change is required.
+
 ## In-memory mode
 
 When persistence is not required, open an environment with

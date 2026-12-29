@@ -170,6 +170,28 @@ run_layout(unsigned int flags) {
 			CHECK(mdb_put(txn, dbi, &key, &value, 0));
 		}
 	}
+	/* Interleave keys shorter than a selector with exact and longer
+	 * matches. Project the same slots again on a page with only gaps. */
+	if (!(flags & MDB_DUPFIXED)) {
+		unsigned char kb[4], vb[5];
+		MDB_val key = {4, kb}, value = {1, vb};
+		be32(kb, 33);
+		be32(vb, 0);
+		CHECK(mdb_put(txn, dbi, &key, &value, 0));
+		value.mv_size = 4;
+		be32(vb, 7);
+		CHECK(mdb_put(txn, dbi, &key, &value, 0));
+		value.mv_size = 5;
+		vb[4] = 1;
+		CHECK(mdb_put(txn, dbi, &key, &value, 0));
+		value.mv_size = 3;
+		be32(vb, 256);
+		CHECK(mdb_put(txn, dbi, &key, &value, 0));
+		value.mv_size = 4;
+		CHECK(mdb_put(txn, dbi, &key, &value, 0));
+		put(txn, dbi, 34, 1, 0, 0);
+		put(txn, dbi, 34, 11, 0, 0);
+	}
 	const unsigned int high_aids[] = {0x10000, 0x1000000, 0x7fffffff,
 					  0x80000000u, 0xffffffffu};
 	for (size_t i = 0; i < 5; i++)

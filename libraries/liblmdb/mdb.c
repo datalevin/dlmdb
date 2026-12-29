@@ -15466,6 +15466,41 @@ mdb_dup_project_page(MDB_cursor *mc, MDB_page *page,
 	return MDB_SUCCESS;
 }
 
+#ifndef MDB_VL32
+/* Raw inline pages can return borrowed keys directly. Merge the sorted
+ * four-byte selectors with the page once, taking the first matching key.
+ * Only missing slots need clearing. No arena or offset fixups are needed. */
+static void
+mdb_dup_project_inline32(MDB_page *page, MDB_dup_projector *p,
+	MDB_val *values, unsigned char *present)
+{
+	unsigned int n = NUMKEYS(page);
+	size_t j = 0;
+	for (unsigned int i = 0; i < n && j < p->count; ++i) {
+		MDB_node *node = NODEPTR(page, i);
+		if (node->mn_ksize < 4)
+			continue;
+		MDB_key_parts parts = {NULL, 0, NODEKEY(page, node),
+				       node->mn_ksize};
+		uint32_t key = mdb_dup_prefix32(&parts);
+		while (j < p->count && p->prefix32[j] < key) {
+			values[j].mv_data = NULL;
+			values[j].mv_size = 0;
+			present[j++] = 0;
+		}
+		if (j < p->count && p->prefix32[j] == key) {
+			values[j].mv_data = (void *)parts.suffix;
+			values[j].mv_size = parts.suffix_len;
+			present[j++] = 1;
+		}
+	}
+	if (j < p->count) {
+		memset(values + j, 0, (p->count - j) * sizeof(*values));
+		memset(present + j, 0, p->count - j);
+	}
+}
+#endif
+
 int
 mdb_cursor_project_dup(MDB_cursor *mc, MDB_dup_projector *p,
 	MDB_val *values, unsigned char *present)
@@ -15490,6 +15525,20 @@ mdb_cursor_project_dup(MDB_cursor *mc, MDB_dup_projector *p,
 	if (rc != MDB_SUCCESS)
 		return rc;
 	p->arena_used = 0;
+#ifndef MDB_VL32
+	if (!(mc->mc_db->md_flags & (MDB_PREFIX_COMPRESSION | MDB_DUPFIXED)) &&
+	    p->prefix32) {
+		node = NODEPTR(page, mc->mc_ki[mc->mc_top]);
+		if ((node->mn_flags & (F_DUPDATA | F_SUBDATA)) == F_DUPDATA) {
+			MDB_page *subpage = NODEDATA(node);
+			if (NUMKEYS(subpage) <= 64 && !IS_LEAF2(subpage)) {
+				mdb_dup_project_inline32(subpage, p,
+					values, present);
+				return MDB_SUCCESS;
+			}
+		}
+	}
+#endif
 	for (size_t i = 0; i < p->count; i++) {
 		values[i].mv_size = 0;
 		values[i].mv_data = NULL;

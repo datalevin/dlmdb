@@ -979,8 +979,19 @@ typedef struct MDB_txninfo {
 #if !(defined(_WIN32) || defined(MDB_USE_POSIX_SEM))
 	union {
 #ifdef MDB_USE_SYSV_SEM
-		int mt2_wlocked;
-#define mti_wlocked	mt2.mt2_wlocked
+		/* Keep wlocked at its old offset. Use the remaining padding
+		 * to identify a set left behind by a crashed last opener.
+		 */
+		struct {
+			int wlocked;
+			unsigned probe;
+			dev_t dev;
+			ino_t ino;
+		} sysv;
+#define mti_wlocked	mt2.sysv.wlocked
+#define mti_semprobe	mt2.sysv.probe
+#define mti_semdev	mt2.sysv.dev
+#define mti_semino	mt2.sysv.ino
 #else
 		mdb_mutex_t	mt2_wmutex;
 #define mti_wmutex	mt2.mt2_wmutex
@@ -990,6 +1001,11 @@ typedef struct MDB_txninfo {
 #endif
 	MDB_reader	mti_readers[1];
 } MDB_txninfo;
+
+#ifdef MDB_USE_SYSV_SEM
+_Static_assert(sizeof(((MDB_txninfo *)0)->mt2) == CACHELINE,
+	"System V lock identity must fit in the existing lock file layout");
+#endif
 
 	/** Lockfile format signature: version, features and field layout */
 #define MDB_LOCK_FORMAT \
@@ -9404,7 +9420,7 @@ mdb_env_excl_lock(MDB_env *env, int *excl)
 	return rc;
 }
 
-#ifdef MDB_USE_HASH
+#if defined(MDB_USE_HASH) || defined(MDB_USE_SYSV_SEM)
 /*
  * hash_64 - 64 bit Fowler/Noll/Vo-0 FNV-1a hash code
  *
@@ -9452,7 +9468,79 @@ mdb_hash(const void *val, size_t len)
 	/* return our new hash value */
 	return hval;
 }
+#endif
 
+#ifdef MDB_USE_SYSV_SEM
+static unsigned
+mdb_sem_base(dev_t dev, ino_t ino)
+{
+	uint64_t identity[2] = {dev, ino};
+	return (unsigned)mdb_hash(identity, sizeof(identity));
+}
+
+/* Keep new keys outside the legacy ftok(path, 'M') range. */
+#define MDB_SEM_PROBES 1024
+static key_t
+mdb_sem_key(unsigned base, unsigned probe)
+{
+	return (key_t)(0x20000000U | ((base + probe) & 0x1fffffffU));
+}
+
+/* The caller holds the exclusive lock on the lock file. ftok() can
+ * map two live files to one key. Never initialize a set just because
+ * its key matches. Peers use the ID published in the lock file.
+ */
+static int ESECT
+mdb_env_setup_sysv(MDB_env *env, int mode)
+{
+	MDB_txninfo *ti = env->me_txns;
+	struct stat st;
+	unsigned short vals[2] = {1, 1};
+	union semun arg;
+	unsigned base, probe = ti->mti_semprobe;
+	int id = ti->mti_semid, fresh;
+
+	if (fstat(env->me_lfd, &st))
+		return errno;
+	base = mdb_sem_base(st.st_dev, st.st_ino);
+
+	/* A crashed last opener may have left its set behind. Check both
+	 * the file identity (lock files can be copied) and the kernel ID
+	 * (keys can be reused). A displaced set can outlive a collision.
+	 */
+	fresh = ti->mti_magic != MDB_MAGIC || ti->mti_format != MDB_LOCK_FORMAT ||
+		ti->mti_semdev != st.st_dev || ti->mti_semino != st.st_ino ||
+		id < 0 || probe >= MDB_SEM_PROBES ||
+		semget(mdb_sem_key(base, probe), 2, 0) != id;
+	if (fresh) {
+		for (probe = 0; probe < MDB_SEM_PROBES; probe++) {
+			key_t key = mdb_sem_key(base, probe);
+			id = semget(key, 2, (mode & 0777) | IPC_CREAT | IPC_EXCL);
+			if (id >= 0)
+				break;
+			if (errno != EEXIST)
+				return errno;
+		}
+		if (id < 0)
+			return EEXIST;
+	}
+	arg.array = vals;
+	if (semctl(id, 0, SETALL, arg) < 0) {
+		int rc = errno;
+		if (fresh)
+			semctl(id, 0, IPC_RMID);
+		return rc;
+	}
+	ti->mti_semdev = st.st_dev;
+	ti->mti_semino = st.st_ino;
+	ti->mti_semprobe = probe;
+	ti->mti_semid = id;
+	ti->mti_rlocked = ti->mti_wlocked = 0;
+	return MDB_SUCCESS;
+}
+#endif
+
+#ifdef MDB_USE_HASH
 /** Hash the string and output the encoded hash.
  * This uses modified RFC1924 Ascii85 encoding to accommodate systems with
  * very short name limits. We don't care about the encoding being reversible,
@@ -9641,19 +9729,10 @@ mdb_env_setup_locks(MDB_env *env, MDB_name *fname, int mode, int *excl)
 		env->me_wmutex = sem_open(MUTEXNAME(env, 'w'), O_CREAT|O_EXCL, mode, 1);
 		if (env->me_wmutex == SEM_FAILED) goto fail_errno;
 #elif defined(MDB_USE_SYSV_SEM)
-		unsigned short vals[2] = {1, 1};
-		key_t key = ftok(fname->mn_val, 'M'); /* fname is lockfile path now */
-		if (key == -1)
-			goto fail_errno;
-		semid = semget(key, 2, (mode & 0777) | IPC_CREAT);
-		if (semid < 0)
-			goto fail_errno;
-		semu.array = vals;
-		if (semctl(semid, 0, SETALL, semu) < 0)
-			goto fail_errno;
-		env->me_txns->mti_semid = semid;
-		env->me_txns->mti_rlocked = 0;
-		env->me_txns->mti_wlocked = 0;
+		rc = mdb_env_setup_sysv(env, mode);
+		if (rc)
+			goto fail;
+		semid = env->me_txns->mti_semid;
 #else	/* MDB_USE_POSIX_MUTEX: */
 		pthread_mutexattr_t mattr;
 
@@ -10070,8 +10149,9 @@ mdb_env_close0(MDB_env *env, int excl)
 				 */
 				if (excl == 0)
 					mdb_env_excl_lock(env, &excl);
-				if (excl > 0)
-					semctl(env->me_rmutex->semid, 0, IPC_RMID);
+				if (excl > 0 &&
+					semctl(env->me_rmutex->semid, 0, IPC_RMID) == 0)
+					env->me_txns->mti_semid = -1;
 			}
 #endif
 		}
